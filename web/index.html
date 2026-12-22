@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Montra Loom — Multi-Composite Portfolio X-Ray & Anti-Overlap Mix Planner</title>
+  <meta name="description" content="See what you truly own across Montra Composites on Elysium. Uncover hidden underlying overlap, plan balanced HYPE allocations, and execute safely through official Montra contracts." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%2305080f'/%3E%3Cpath d='M3 6.5 C 9 6.5, 11 17.5, 21 17.5' stroke='%2345e3b0' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M3 17.5 C 9 17.5, 11 6.5, 21 6.5' stroke='%238ab4ff' stroke-width='2' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='12' r='2.3' fill='%2305080f' stroke='%2345e3b0' stroke-width='1.5'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
+</head>
+<body>
+  <!-- Ambient Optical Aurora & Woven Horizon -->
+  <div class="ambient-stage" aria-hidden="true">
+    <div class="ambient-orb orb-loom"></div>
+    <div class="ambient-orb orb-cobalt"></div>
+    <svg class="horizon-svg" viewBox="0 0 1440 280" preserveAspectRatio="xMidYMin slice" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <radialGradient id="loomAurora" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#45e3b0" stop-opacity="0.18" />
+          <stop offset="55%" stop-color="#7da2ff" stop-opacity="0.07" />
+          <stop offset="100%" stop-color="#05080f" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <circle cx="1060" cy="72" r="155" fill="url(#loomAurora)" />
+      <path d="M0 212 C 300 174, 540 232, 840 198 C 1100 168, 1280 202, 1440 184" stroke="#45e3b0" stroke-opacity="0.09" stroke-width="1" />
+      <path d="M0 196 C 280 228, 560 168, 860 208 C 1120 240, 1280 182, 1440 204" stroke="#8ab4ff" stroke-opacity="0.08" stroke-width="1" />
+    </svg>
+  </div>
+
+  <!-- Masthead with Sliding Navigation Indicator -->
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a href="#mix" class="brand-mark" id="brandHome" aria-label="Montra Loom Home">
+        <span class="brand-icon-wrap">
+          <svg class="loom-emblem" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M3 6.5 C 9 6.5, 11 17.5, 21 17.5" stroke="#45e3b0" stroke-width="1.9" stroke-linecap="round" />
+            <path d="M3 17.5 C 9 17.5, 11 6.5, 21 6.5" stroke="#8ab4ff" stroke-opacity="0.92" stroke-width="1.9" stroke-linecap="round" />
+            <circle cx="12" cy="12" r="2.3" fill="#05080f" stroke="#45e3b0" stroke-width="1.5" />
+          </svg>
+        </span>
+        <span class="brand-title">Montra Loom</span>
+        <span class="brand-chip">99901</span>
+      </a>
+
+      <nav class="primary-nav" id="primaryNav" aria-label="Main navigation">
+        <span class="nav-slider" id="navSlider" aria-hidden="true"></span>
+        <button type="button" class="nav-tab is-active" data-tab="mix" id="tabMix">Mix &amp; Zap</button>
+        <button type="button" class="nav-tab" data-tab="xray" id="tabXray">Wallet X-Ray</button>
+        <button type="button" class="nav-tab" data-tab="flow" id="tabFlow">
+          Market Flow
+          <span class="nav-count" id="flowNoticeCount" aria-hidden="true"></span>
+        </button>
+      </nav>
+
+      <div class="header-actions">
+        <div class="chain-status" id="chainStatus" title="Verified against Montra Registry 0xF1E2...2aa7">
+          <span class="status-dot" id="chainDot"></span>
+          <span class="mono-sm" id="blockDisplay">Syncing…</span>
+        </div>
+        <button type="button" class="btn-primary-dark" id="connectWalletBtn">Connect wallet</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <!-- ========================================================== -->
+    <!-- VIEW 1: MIX & ZAP WORKBENCH                                 -->
+    <!-- ========================================================== -->
+    <section class="view-section is-active" id="view-mix" aria-labelledby="mixHeading">
+      <div class="compact-hero stagger-1">
+        <div class="compact-hero-copy">
+          <div class="hero-kicker">
+            <span class="kicker-dot"></span>
+            <span>Elysium Multi-Composite Workbench</span>
+            <span class="kicker-sep">·</span>
+            <span class="kicker-meta" id="marketHoursInline">Checking US equity session…</span>
+          </div>
+          <h1 class="display-title" id="mixHeading">Weave composites <span class="hero-prism">without doubling up.</span></h1>
+          <p class="hero-lede">
+            Split HYPE across verified Montra Flagships without silently stacking <span class="overlap-text">wNVDAx</span> or <span class="overlap-text">EQSPCX</span>, then Zap In straight through official <code class="inline-code">CompositeZapV3</code>.
+          </p>
+        </div>
+        <div class="verified-seal" id="registrySealMix">
+          <span class="seal-dot"></span>
+          <span>Registry 0xF1E2…2aa7</span>
+        </div>
+      </div>
+
+      <!-- 4-Column Kinetic Telemetry Ledger -->
+      <div class="ledger-grid stagger-2" id="mixLedger">
+        <div class="ledger-cell">
+          <div class="ledger-label">Planned Split</div>
+          <div class="ledger-value" id="metricPlannedBudget">10.00 HYPE</div>
+          <div class="ledger-sub" id="metricPlannedUsd">—</div>
+        </div>
+        <div class="ledger-cell">
+          <div class="ledger-label">Hidden Overlap</div>
+          <div class="ledger-value overlap-text" id="metricOverlapPct">—</div>
+          <div class="ledger-sub" id="metricOverlapDelta">vs naive equal split</div>
+        </div>
+        <div class="ledger-cell">
+          <div class="ledger-label">Effective Assets</div>
+          <div class="ledger-value" id="metricEffectiveAssets">—</div>
+          <div class="ledger-sub" id="metricMaxSingle">Largest underlying share</div>
+        </div>
+        <div class="ledger-cell">
+          <div class="ledger-label">US Equity Session</div>
+          <div class="ledger-value" id="metricMarketStatus">—</div>
+          <div class="ledger-sub" id="metricMarketTime">—</div>
+        </div>
+      </div>
+
+      <!-- Optional Wallet-Aware Rebalance Ribbon -->
+      <div class="context-ribbon is-hidden" id="walletRebalanceRibbon">
+        <div class="ribbon-left">
+          <span class="ribbon-badge" id="rebalanceBadge">Wallet Active</span>
+          <span id="rebalanceRibbonText">Optimize this HYPE split on top of existing holdings.</span>
+        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="includeExistingToggle" checked />
+          <span class="toggle-label">Factor in existing holdings</span>
+        </label>
+      </div>
+
+      <!-- UNIFIED TWO-COLUMN WORKBENCH -->
+      <div class="workbench-grid stagger-3">
+        <!-- LEFT PANEL: Allocate & Zap In -->
+        <div class="surface-panel alloc-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2 class="panel-title">Allocate &amp; Zap In</h2>
+              <p class="panel-sub">Tune your split and mint directly via official Montra contracts.</p>
+            </div>
+            <div class="slip-group">
+              <span class="mini-label">Slippage</span>
+              <div class="recessed-tray slip-tray" id="slipTray" role="group" aria-label="Slippage tolerance">
+                <span class="tray-thumb" aria-hidden="true"></span>
+                <button type="button" class="tray-btn slip-btn" data-slip="100">1%</button>
+                <button type="button" class="tray-btn slip-btn is-active" data-slip="150">1.5%</button>
+                <button type="button" class="tray-btn slip-btn" data-slip="250">2.5%</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Premium Swap-Style Budget Input Box -->
+          <div class="budget-box">
+            <div class="budget-box-top">
+              <span class="mini-label">Allocation Budget</span>
+              <span class="mono-sm muted" id="budgetUsdInline">≈ $0.00</span>
+            </div>
+            <div class="budget-box-main">
+              <div class="budget-input-wrap">
+                <input type="number" id="budgetInput" min="0.1" max="100000" step="0.5" value="10" aria-label="Budget in HYPE" />
+                <span class="token-pill">
+                  <span class="token-dot dot-hype"></span>
+                  HYPE
+                </span>
+              </div>
+              <div class="recessed-tray preset-tray" id="budgetTray" role="group" aria-label="Quick HYPE presets">
+                <span class="tray-thumb" aria-hidden="true"></span>
+                <button type="button" class="tray-btn" data-budget="1">1</button>
+                <button type="button" class="tray-btn" data-budget="5">5</button>
+                <button type="button" class="tray-btn is-active" data-budget="10">10</button>
+                <button type="button" class="tray-btn" data-budget="25">25</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Flash-Step Sliding Segmented Bar (Zero clipping on any screen width!) -->
+          <div class="recessed-tray mode-tray" id="modeTray" role="tablist" aria-label="Weave objective">
+            <span class="tray-thumb" aria-hidden="true"></span>
+            <button type="button" class="tray-btn is-active" data-mode="anti_overlap">Anti-Overlap</button>
+            <button type="button" class="tray-btn" data-mode="balanced">Balanced</button>
+            <button type="button" class="tray-btn" data-mode="crypto_core">Crypto</button>
+            <button type="button" class="tray-btn" data-mode="ai_tech">AI &amp; Tech</button>
+            <button type="button" class="tray-btn" data-mode="custom">Custom</button>
+          </div>
+
+          <!-- Live Flagship Allocation Cards -->
+          <div class="alloc-list-head">
+            <span class="mini-label">Recommended Split</span>
+            <span class="mono-sm muted" id="allocCustomSumNote">4 verified flagships</span>
+          </div>
+
+          <div class="alloc-cards" id="allocCardsList">
+            <div class="loading-skeleton">Calculating optimal split…</div>
+          </div>
+
+          <!-- Guided Batch Zap Footer -->
+          <div class="alloc-footer-bar">
+            <div class="alloc-footer-meta">
+              <div class="mono-sm" id="batchSummaryLine">4 baskets · 10.00 HYPE total</div>
+              <div class="sym-sub">Official <code class="inline-code">CompositeZapV3</code> · unspent HYPE auto-refunds</div>
+            </div>
+            <button type="button" class="btn-loom-glow" id="zapAllBtn">
+              <span>Zap full split</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- RIGHT PANEL: Living Look-Through Loom -->
+        <div class="surface-panel loom-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2 class="panel-title">Look-Through Loom</h2>
+              <p class="panel-sub">Hover any allocation card or asset to spotlight live exposure flow.</p>
+            </div>
+            <div class="loom-legend">
+              <span class="legend-item"><i class="swatch swatch-base"></i>Single</span>
+              <span class="legend-item"><i class="swatch swatch-overlap"></i>Overlap</span>
+            </div>
+          </div>
+
+          <!-- Macro Crypto vs US Equity Balance Bar -->
+          <div class="macro-split-bar" id="macroSplitBar">
+            <div class="macro-bar-labels">
+              <span class="mono-sm loom-text" id="macroCryptoLabel">Crypto —%</span>
+              <span class="mono-sm cobalt-text" id="macroEquityLabel">US Equity &amp; AI —%</span>
+            </div>
+            <div class="macro-track">
+              <div class="macro-fill-crypto" id="macroCryptoFill" style="width:30%"></div>
+              <div class="macro-fill-equity" id="macroEquityFill" style="width:70%"></div>
+            </div>
+          </div>
+
+          <!-- Living Animated SVG Loom Diagram -->
+          <div class="loom-stage-inline" id="mixLoomStage">
+            <div class="loading-skeleton">Weaving live Elysium basket weights…</div>
+          </div>
+
+          <!-- Compact Comparison & Pairwise Shared Legs Footer -->
+          <div class="loom-proof-strip">
+            <div class="proof-metric">
+              <span class="mini-label">Concentration (HHI)</span>
+              <div class="proof-val" id="proofHhiText">—</div>
+            </div>
+            <div class="proof-metric">
+              <span class="mini-label">Shared Stock Pairs</span>
+              <div class="proof-chips" id="pairwiseCompactChips"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================== -->
+    <!-- VIEW 2: WALLET X-RAY                                        -->
+    <!-- ========================================================== -->
+    <section class="view-section" id="view-xray" aria-labelledby="xrayHeading">
+      <div class="compact-hero">
+        <div class="compact-hero-copy">
+          <div class="hero-kicker">
+            <span class="kicker-dot"></span>
+            <span>Multicall3 · On-Chain previewRedeem Look-Through</span>
+          </div>
+          <h1 class="display-title" id="xrayHeading">See every asset your wallet <span class="hero-prism">truly owns.</span></h1>
+          <p class="hero-lede">
+            Connect your Elysium wallet for exact on-chain <code class="inline-code">previewRedeem</code> balances and direct Harvest/Redeem — or paste any public <code class="inline-code">0x…</code> address to inspect read-only.
+          </p>
+        </div>
+      </div>
+
+      <div class="xray-search-bar">
+        <form class="address-form" id="addressLookupForm" novalidate>
+          <input
+            type="text"
+            id="walletAddressInput"
+            class="address-input"
+            placeholder="Paste any Elysium 0x… wallet address to inspect read-only"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Elysium wallet address"
+          />
+          <button type="submit" class="btn-loom-glow" id="inspectAddressBtn">Inspect address</button>
+          <button type="button" class="btn-primary-dark" id="xrayConnectBtn">Connect my wallet</button>
+        </form>
+
+        <div class="public-shortcuts" id="publicWalletShortcuts">
+          <span class="shortcut-label">Inspect a public mainnet address (read-only):</span>
+          <div class="shortcut-chips" id="publicWalletChips"></div>
+        </div>
+      </div>
+
+      <div class="mode-banner is-hidden" id="walletIdentityBanner" role="status">
+        <div class="banner-body">
+          <span class="banner-tag" id="walletBannerTag">READ-ONLY</span>
+          <span class="banner-text" id="walletBannerText"></span>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="btn-ghost-sm" id="rebalanceFromXrayBtn">Balance in Mix &amp; Zap →</button>
+          <button type="button" class="btn-ghost-sm" id="clearWalletViewBtn">Clear</button>
+        </div>
+      </div>
+
+      <div class="unconnected-panel" id="xrayIdleState">
+        <div class="unconnected-grid">
+          <div class="unconnected-col">
+            <div class="step-num">01</div>
+            <h3 class="unconnected-title">Your wallet stays private</h3>
+            <p class="unconnected-copy">Click <strong>Connect my wallet</strong> to scan your Elysium (99901) address and unlock direct Harvest &amp; Redeem transactions on official Montra contracts.</p>
+          </div>
+          <div class="unconnected-col">
+            <div class="step-num">02</div>
+            <h3 class="unconnected-title">Exact on-chain look-through</h3>
+            <p class="unconnected-copy">Every balance is verified live via <code class="inline-code">Multicall3</code> and unpacked with <code class="inline-code">previewRedeem(shares)</code> — revealing exact token units, never raw wei.</p>
+          </div>
+          <div class="unconnected-col">
+            <div class="step-num">03</div>
+            <h3 class="unconnected-title">Inspect any public address</h3>
+            <p class="unconnected-copy">Prefer read-only? Paste any Elysium <code class="inline-code">0x…</code> address above or select a labeled public holder to audit overlap without connecting.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="xray-results is-hidden" id="xrayResults">
+        <div class="ledger-grid">
+          <div class="ledger-cell">
+            <div class="ledger-label">Composite Holdings</div>
+            <div class="ledger-value" id="xrayTotalUsd">—</div>
+            <div class="ledger-sub" id="xrayTotalHype">—</div>
+          </div>
+          <div class="ledger-cell">
+            <div class="ledger-label">Hidden Overlap</div>
+            <div class="ledger-value overlap-text" id="xrayOverlapPct">—</div>
+            <div class="ledger-sub" id="xrayOverlapSub">—</div>
+          </div>
+          <div class="ledger-cell">
+            <div class="ledger-label">Unclaimed Rewards Inside</div>
+            <div class="ledger-value" id="xrayRewardsUsd">—</div>
+            <div class="ledger-sub" id="xrayNativeHype">—</div>
+          </div>
+          <div class="ledger-cell">
+            <div class="ledger-label">Effective Diversification</div>
+            <div class="ledger-value" id="xrayEffective">—</div>
+            <div class="ledger-sub" id="xrayClassSplit">—</div>
+          </div>
+        </div>
+
+        <div class="notices-stack" id="xrayWarnings"></div>
+
+        <div class="zero-holdings-panel is-hidden" id="xrayZeroHoldings">
+          <h3 class="panel-title">No Montra Composites in this wallet yet</h3>
+          <p class="band-desc" id="xrayZeroCopy">This Elysium wallet holds 0 composite shares across all scanned baskets.</p>
+          <button type="button" class="btn-loom-glow" id="goPlanFromZeroBtn">Open Mix &amp; Zap →</button>
+        </div>
+
+        <div id="xrayPopulatedContent">
+          <div class="workbench-grid">
+            <div class="surface-panel">
+              <div class="panel-header-row">
+                <div>
+                  <h2 class="panel-title" id="xrayPositionsTitle">Held Composites</h2>
+                  <p class="panel-sub" id="xrayPositionsSub">Read-only on-chain balances · Connect your own wallet to Harvest or Redeem.</p>
+                </div>
+              </div>
+              <div class="alloc-cards" id="xrayPositionsCards"></div>
+            </div>
+
+            <div class="surface-panel loom-panel">
+              <div class="panel-header-row">
+                <div>
+                  <h2 class="panel-title">Wallet Exposure Loom</h2>
+                  <p class="panel-sub">Live on-chain <code class="inline-code">previewRedeem</code> breakdown.</p>
+                </div>
+              </div>
+              <div class="loom-stage-inline" id="xrayLoomStage"></div>
+            </div>
+          </div>
+
+          <section class="editorial-band">
+            <div class="band-head">
+              <div>
+                <h2 class="band-title">True Underlying Breakdown</h2>
+                <p class="band-desc">Exact token units combined across all composites held in this wallet.</p>
+              </div>
+            </div>
+            <div class="surface-panel table-panel">
+              <div class="table-wrap">
+                <table class="ledger-table">
+                  <thead>
+                    <tr>
+                      <th>Asset</th>
+                      <th>Class</th>
+                      <th class="num">Exact Units</th>
+                      <th class="num">Value</th>
+                      <th class="num">Share</th>
+                      <th>Origin Baskets</th>
+                    </tr>
+                  </thead>
+                  <tbody id="xrayUnderlyingBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================== -->
+    <!-- VIEW 3: MARKET FLOW                                         -->
+    <!-- ========================================================== -->
+    <section class="view-section" id="view-flow" aria-labelledby="flowHeading">
+      <div class="compact-hero">
+        <div class="compact-hero-copy">
+          <div class="hero-kicker">
+            <span class="kicker-dot"></span>
+            <span id="flowSyncMeta">Elysium Liquidity · Live Uniswap v4 &amp; Mint Flow</span>
+          </div>
+          <h1 class="display-title" id="flowHeading">Mainnet capital flow &amp; <span class="hero-prism">pool liquidity tape.</span></h1>
+          <p class="hero-lede">
+            Track real-time Uniswap v4 depth shifts, same-tx atomic arbitrage (<code class="inline-code">mint + pool_sell</code>), and active composite wallets — click any address to open its full Wallet X-Ray.
+          </p>
+        </div>
+      </div>
+
+      <div class="notices-grid" id="flowNoticesGrid"></div>
+
+      <section class="editorial-band">
+        <div class="band-head">
+          <div>
+            <h2 class="band-title">Live Mainnet Activity Tape</h2>
+            <p class="band-desc">Click any account address to inspect its full look-through holdings read-only in Wallet X-Ray.</p>
+          </div>
+          <div class="recessed-tray flow-tray" id="flowFilters" role="tablist" aria-label="Activity filter">
+            <span class="tray-thumb" aria-hidden="true"></span>
+            <button type="button" class="tray-btn is-active" data-filter="all">All</button>
+            <button type="button" class="tray-btn" data-filter="lp">LP Moves</button>
+            <button type="button" class="tray-btn" data-filter="arb">Atomic Arb</button>
+            <button type="button" class="tray-btn" data-filter="swap">Swaps &amp; Mints</button>
+          </div>
+        </div>
+
+        <div class="surface-panel table-panel">
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Composite</th>
+                  <th class="num">Size (HYPE)</th>
+                  <th class="num">Value (USD)</th>
+                  <th>Account</th>
+                  <th class="num">Tx</th>
+                </tr>
+              </thead>
+              <tbody id="flowTapeBody">
+                <tr><td colspan="6" class="empty-row">Loading Elysium mainnet activity…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-pagination" id="flowPagination" aria-label="Activity tape pagination"></div>
+        </div>
+      </section>
+
+      <section class="editorial-band">
+        <div class="band-head">
+          <div>
+            <h2 class="band-title">Live Flow API &amp; Standalone Alert Script</h2>
+            <p class="band-desc">Query the live JSON endpoint from any app, or download the single-file Python watcher (zero external packages) to send LP &amp; arb alerts to Telegram, Discord, or Slack.</p>
+          </div>
+          <div class="band-actions">
+            <a href="/downloads/loom_flow_bot.py" download="loom_flow_bot.py" class="btn-loom-glow" id="downloadBotBtn">Download loom_flow_bot.py ↓</a>
+            <button type="button" class="btn-primary-dark" id="copyBotCmdBtn">Copy curl</button>
+          </div>
+        </div>
+        <pre class="code-strip" id="botCmdBlock"><code>curl -s "https://montra-loom.cloud.run/api/flow?limit=20" | jq '.notices'</code></pre>
+      </section>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <span class="mono-sm">MONTRA LOOM · ELYSIUM 99901</span>
+        <span class="footer-sep">·</span>
+        <span class="mono-sm muted" id="footerRegistryProof">Registry 0xF1E2…2aa7 · Zero Custom Contract Risk</span>
+      </div>
+      <div class="footer-right">
+        <a href="https://composites.montramarkets.xyz" target="_blank" rel="noopener noreferrer" class="footer-link">Montra Composites ↗</a>
+        <a href="https://elysium.kinetiq.xyz/explorer" target="_blank" rel="noopener noreferrer" class="footer-link">Elysium Explorer ↗</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Centered DeFi Transaction Checkout Modal -->
+  <div class="drawer-backdrop is-hidden" id="txDrawerBackdrop" role="dialog" aria-modal="true" aria-labelledby="txDrawerTitle">
+    <div class="tx-drawer">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-kicker" id="txDrawerKicker">OFFICIAL MONTRA CONTRACT</div>
+          <h2 class="drawer-title" id="txDrawerTitle">Review Transaction</h2>
+        </div>
+        <button type="button" class="drawer-close" id="closeTxDrawer" aria-label="Close transaction dialog">✕</button>
+      </div>
+
+      <div class="queue-wrap is-hidden" id="txQueueWrap">
+        <div class="queue-stepper" id="txQueueStepper"></div>
+        <div class="queue-progress-track"><div class="queue-progress-fill" id="txQueueProgressFill"></div></div>
+      </div>
+
+      <div class="drawer-body" id="txDrawerBody">
+        <div class="loading-skeleton">Building verified calldata from live Elysium state…</div>
+      </div>
+
+      <div class="drawer-footer">
+        <div class="drawer-status mono-sm" id="txDrawerStatus"></div>
+        <div class="drawer-actions">
+          <button type="button" class="btn-primary-dark" id="cancelTxBtn">Cancel</button>
+          <button type="button" class="btn-ghost-sm is-hidden" id="nextQueueBtn">Next step →</button>
+          <button type="button" class="btn-loom-glow" id="confirmTxBtn">Connect wallet to execute</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+
+  <script src="/static/app.js?v=7" defer></script>
+</body>
+</html>

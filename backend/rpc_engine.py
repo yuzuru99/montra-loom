@@ -1,0 +1,543 @@
+"""Pure-Python Elysium (Chain 99901) JSON-RPC, Multicall3 & Montra Official ABI Engine.
+
+Zero external crypto dependencies:
+- Standard Ethereum Keccak-256 (0x01 domain separator)
+- Registry verification against pinned Montra Registry 0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7
+- Single-batch Multicall3 wallet scanner across all 45+ Montra composites + on-chain previewRedeem
+- Exact Solidity ABI calldata builders for official Montra contracts:
+    * Composite.harvest(uint256)
+    * Composite.redeem(uint256,address,uint256,uint256[])
+    * CompositeZapV3.zapIn((address,uint256,(address,address,uint24,int24,address)[][],uint256[],address,uint256))
+    * ERC20.approve(address,uint256)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+ELYSIUM_CHAIN_ID = 99901
+ELYSIUM_RPC_URL = "https://rpc.montramarkets.xyz"
+ELYSIUM_EXPLORER_URL = "https://elysium.kinetiq.xyz/explorer"
+
+# Official pinned Montra Registry & Elysium Multicall3
+MONTRA_REGISTRY_ADDRESS = "0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7"
+MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
+WHYPE_ADDRESS = "0xbA876237B0F021A6c6D852d6c26E107997cC5E81"
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+# --- Pure-Python Ethereum Keccak-256 ---
+
+_RC = (
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+)
+_ROT = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
+
+
+def _rotl64(x: int, n: int) -> int:
+    return ((x << n) | (x >> (64 - n))) & _MASK64
+
+
+def _keccak_f(st: list[list[int]]) -> None:
+    for rc in _RC:
+        c = [st[x][0] ^ st[x][1] ^ st[x][2] ^ st[x][3] ^ st[x][4] for x in range(5)]
+        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(5):
+                st[x][y] ^= d[x]
+        b = [[0] * 5 for _ in range(5)]
+        for x in range(5):
+            for y in range(5):
+                b[y][(2 * x + 3 * y) % 5] = _rotl64(st[x][y], _ROT[x][y])
+        for x in range(5):
+            for y in range(5):
+                st[x][y] = b[x][y] ^ ((~b[(x + 1) % 5][y]) & b[(x + 2) % 5][y])
+        st[0][0] ^= rc
+
+
+def keccak256(data: bytes) -> bytes:
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != rate - 1:
+        padded.append(0x00)
+    padded.append(0x80)
+    st = [[0] * 5 for _ in range(5)]
+    for off in range(0, len(padded), rate):
+        block = padded[off : off + rate]
+        for i in range(rate // 8):
+            st[i % 5][i // 5] ^= int.from_bytes(block[i * 8 : (i + 1) * 8], "little")
+        _keccak_f(st)
+    out = bytearray()
+    for i in range(4):
+        out.extend(st[i % 5][i // 5].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def selector(signature: str) -> bytes:
+    return keccak256(signature.encode("ascii"))[:4]
+
+
+# Precomputed canonical 4-byte selectors (verified live against Elysium 99901)
+SEL_REGISTRY_GET = selector("get(bytes32)")  # 0x8eaa6ac0
+SEL_IS_COMPOSITE = selector("isComposite(address)")  # 0xae6a0bab
+SEL_BALANCE_OF = selector("balanceOf(address)")  # 0x70a08231
+SEL_PREVIEW_REDEEM = selector("previewRedeem(uint256)")  # 0x4cdad506
+SEL_ASSETS = selector("assets()")  # 0x71a97305
+SEL_CLAIM_MASK = selector("claimMask()")  # 0x380ffbf6
+SEL_HARVEST = selector("harvest(uint256)")  # 0xddc63262
+SEL_REDEEM = selector("redeem(uint256,address,uint256,uint256[])")  # 0x815822c1
+SEL_AGGREGATE3 = selector("aggregate3((address,bool,bytes)[])")  # 0x82ad56cb
+SEL_ZAP_IN = selector(
+    "zapIn((address,uint256,(address,address,uint24,int24,address)[][],uint256[],address,uint256))"
+)  # 0x90f92706
+SEL_APPROVE = selector("approve(address,uint256)")  # 0x095ea7b3
+
+
+def is_valid_address(addr: str) -> bool:
+    return bool(addr and ADDR_RE.match(addr.strip()))
+
+
+def normalize_address(addr: str) -> str:
+    clean = addr.strip()
+    if not ADDR_RE.match(clean):
+        raise ValueError(f"Invalid Elysium address: {addr}")
+    return clean.lower()
+
+
+def checksum_address(addr: str) -> str:
+    clean = normalize_address(addr)[2:]
+    hashed = keccak256(clean.encode("ascii")).hex()
+    return "0x" + "".join(
+        ch.upper() if ch in "abcdef" and int(hashed[i], 16) >= 8 else ch
+        for i, ch in enumerate(clean)
+    )
+
+
+# --- Minimal Exact Solidity ABI Encoders / Decoders ---
+
+
+def enc_uint256(val: int) -> bytes:
+    if val < 0 or val >= (1 << 256):
+        raise ValueError(f"uint256 out of range: {val}")
+    return val.to_bytes(32, "big")
+
+
+def enc_int24(val: int) -> bytes:
+    if val < -(1 << 23) or val >= (1 << 23):
+        raise ValueError(f"int24 out of range: {val}")
+    return val.to_bytes(32, "big", signed=True)
+
+
+def enc_address(addr: str) -> bytes:
+    raw = bytes.fromhex(normalize_address(addr)[2:])
+    return b"\x00" * 12 + raw
+
+
+def enc_bool(val: bool) -> bytes:
+    return enc_uint256(1 if val else 0)
+
+
+def enc_bytes(data: bytes) -> bytes:
+    pad = (32 - (len(data) % 32)) % 32
+    return enc_uint256(len(data)) + data + (b"\x00" * pad)
+
+
+def enc_uint256_array(values: list[int]) -> bytes:
+    return enc_uint256(len(values)) + b"".join(enc_uint256(v) for v in values)
+
+
+def enc_pool_key(hop: dict[str, Any]) -> bytes:
+    """Encode static tuple PoolKey(address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks)."""
+    return (
+        enc_address(hop["currency0"])
+        + enc_address(hop["currency1"])
+        + enc_uint256(int(hop["fee"]))
+        + enc_int24(int(hop["tickSpacing"]))
+        + enc_address(hop["hooks"])
+    )
+
+
+def enc_pool_key_array(hops: list[dict[str, Any]]) -> bytes:
+    return enc_uint256(len(hops)) + b"".join(enc_pool_key(h) for h in hops)
+
+
+def enc_pool_key_matrix(routes: list[list[dict[str, Any]]]) -> bytes:
+    """Encode dynamic PoolKey[][] array."""
+    n = len(routes)
+    encoded_rows = [enc_pool_key_array(r) for r in routes]
+    head = bytearray()
+    tail = bytearray()
+    offset = 32 * n
+    for row in encoded_rows:
+        head.extend(enc_uint256(offset))
+        tail.extend(row)
+        offset += len(row)
+    return enc_uint256(n) + bytes(head) + bytes(tail)
+
+
+def encode_balance_of(account: str) -> bytes:
+    return SEL_BALANCE_OF + enc_address(account)
+
+
+def encode_preview_redeem(shares_wei: int) -> bytes:
+    return SEL_PREVIEW_REDEEM + enc_uint256(shares_wei)
+
+
+def encode_is_composite(composite: str) -> bytes:
+    return SEL_IS_COMPOSITE + enc_address(composite)
+
+
+def encode_registry_get(key_ascii: str) -> bytes:
+    raw = key_ascii.encode("ascii")
+    if len(raw) > 32:
+        raise ValueError("Registry key exceeds 32 bytes")
+    return SEL_REGISTRY_GET + raw.ljust(32, b"\x00")
+
+
+def encode_harvest(mask: int) -> str:
+    return "0x" + (SEL_HARVEST + enc_uint256(mask)).hex()
+
+
+def encode_redeem(shares_wei: int, to: str, skip_mask: int, min_out: list[int]) -> str:
+    """Encode Composite.redeem(uint256 shares, address to, uint256 skipMask, uint256[] minOut)."""
+    # 4 top-level args: 3 static + 1 dynamic at offset 0x80 (128)
+    payload = (
+        SEL_REDEEM
+        + enc_uint256(shares_wei)
+        + enc_address(to)
+        + enc_uint256(skip_mask)
+        + enc_uint256(128)
+        + enc_uint256_array(min_out)
+    )
+    return "0x" + payload.hex()
+
+
+def encode_zap_in(
+    composite: str,
+    shares_wei: int,
+    routes: list[list[dict[str, Any]]],
+    max_spend: list[int],
+    to: str,
+    deadline: int,
+) -> str:
+    """Encode CompositeZapV3.zapIn(Buy calldata b) where Buy is a dynamic tuple."""
+    # Buy has 6 fields:
+    # 0: composite (address, static)
+    # 1: shares (uint256, static)
+    # 2: routes (PoolKey[][], dynamic -> offset)
+    # 3: maxSpend (uint256[], dynamic -> offset)
+    # 4: to (address, static)
+    # 5: deadline (uint256, static)
+    routes_bytes = enc_pool_key_matrix(routes)
+    max_spend_bytes = enc_uint256_array(max_spend)
+
+    head_size = 6 * 32  # 192 bytes
+    routes_offset = head_size
+    max_spend_offset = head_size + len(routes_bytes)
+
+    buy_struct = (
+        enc_address(composite)
+        + enc_uint256(shares_wei)
+        + enc_uint256(routes_offset)
+        + enc_uint256(max_spend_offset)
+        + enc_address(to)
+        + enc_uint256(deadline)
+        + routes_bytes
+        + max_spend_bytes
+    )
+    # Single dynamic tuple parameter starts at offset 0x20 (32)
+    return "0x" + (SEL_ZAP_IN + enc_uint256(32) + buy_struct).hex()
+
+
+def encode_aggregate3(calls: list[tuple[str, bool, bytes]]) -> str:
+    """Encode Multicall3.aggregate3(Call3[] calldata calls)."""
+    n = len(calls)
+    encoded_items: list[bytes] = []
+    for target, allow_failure, call_data in calls:
+        # Call3 is dynamic: (address target, bool allowFailure, bytes callData)
+        item = enc_address(target) + enc_bool(allow_failure) + enc_uint256(96) + enc_bytes(call_data)
+        encoded_items.append(item)
+
+    arr_head = bytearray()
+    arr_tail = bytearray()
+    offset = 32 * n
+    for item in encoded_items:
+        arr_head.extend(enc_uint256(offset))
+        arr_tail.extend(item)
+        offset += len(item)
+
+    arr_encoded = enc_uint256(n) + bytes(arr_head) + bytes(arr_tail)
+    return "0x" + (SEL_AGGREGATE3 + enc_uint256(32) + arr_encoded).hex()
+
+
+def decode_uint256_array(data: bytes) -> list[int]:
+    if len(data) < 64:
+        return []
+    offset = int.from_bytes(data[0:32], "big")
+    if offset + 32 > len(data):
+        return []
+    length = int.from_bytes(data[offset : offset + 32], "big")
+    out: list[int] = []
+    pos = offset + 32
+    for _ in range(length):
+        if pos + 32 > len(data):
+            break
+        out.append(int.from_bytes(data[pos : pos + 32], "big"))
+        pos += 32
+    return out
+
+
+def decode_address_array(data: bytes) -> list[str]:
+    if len(data) < 64:
+        return []
+    offset = int.from_bytes(data[0:32], "big")
+    if offset + 32 > len(data):
+        return []
+    length = int.from_bytes(data[offset : offset + 32], "big")
+    out: list[str] = []
+    pos = offset + 32
+    for _ in range(length):
+        if pos + 32 > len(data):
+            break
+        out.append("0x" + data[pos + 12 : pos + 32].hex())
+        pos += 32
+    return out
+
+
+def decode_aggregate3_result(hex_result: str) -> list[tuple[bool, bytes]]:
+    raw = bytes.fromhex(hex_result[2:] if hex_result.startswith("0x") else hex_result)
+    if len(raw) < 64:
+        return []
+    arr_offset = int.from_bytes(raw[0:32], "big")
+    length = int.from_bytes(raw[arr_offset : arr_offset + 32], "big")
+    base = arr_offset + 32
+    results: list[tuple[bool, bytes]] = []
+    for i in range(length):
+        elem_rel = int.from_bytes(raw[base + i * 32 : base + (i + 1) * 32], "big")
+        elem_pos = base + elem_rel
+        success = int.from_bytes(raw[elem_pos : elem_pos + 32], "big") != 0
+        bytes_rel = int.from_bytes(raw[elem_pos + 32 : elem_pos + 64], "big")
+        bytes_pos = elem_pos + bytes_rel
+        b_len = int.from_bytes(raw[bytes_pos : bytes_pos + 32], "big")
+        ret_data = raw[bytes_pos + 32 : bytes_pos + 32 + b_len]
+        results.append((success, ret_data))
+    return results
+
+
+# --- Live Elysium JSON-RPC Client ---
+
+
+class ElysiumRPCError(RuntimeError):
+    pass
+
+
+class ElysiumRPC:
+    """Thread-safe Elysium Mainnet (99901) JSON-RPC client with short TTL cache for registry/block."""
+
+    def __init__(self, rpc_url: str = ELYSIUM_RPC_URL, timeout: float = 12.0) -> None:
+        self.rpc_url = rpc_url
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._registry_cache: tuple[float, dict[str, Any]] | None = None
+
+    def call(self, method: str, params: list[Any]) -> Any:
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
+        req = urllib.request.Request(
+            self.rpc_url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "MontraLoom/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ElysiumRPCError(f"RPC {method} failed: {exc}") from exc
+
+        if "error" in body and body["error"]:
+            raise ElysiumRPCError(f"RPC {method} error: {body['error']}")
+        return body.get("result")
+
+    def batch(self, requests: list[tuple[str, list[Any]]]) -> list[Any]:
+        payload = json.dumps(
+            [{"jsonrpc": "2.0", "id": idx + 1, "method": m, "params": p} for idx, (m, p) in enumerate(requests)]
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self.rpc_url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "MontraLoom/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                items = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ElysiumRPCError(f"RPC batch failed: {exc}") from exc
+
+        by_id = {item["id"]: item for item in items}
+        return [by_id.get(idx + 1, {}) for idx in range(len(requests))]
+
+    def aggregate3(self, calls: list[tuple[str, bool, bytes]]) -> list[tuple[bool, bytes]]:
+        if not calls:
+            return []
+        data = encode_aggregate3(calls)
+        res = self.call("eth_call", [{"to": MULTICALL3_ADDRESS, "data": data}, "latest"])
+        return decode_aggregate3_result(res)
+
+    def get_verified_registry(self, force: bool = False) -> dict[str, Any]:
+        """Verify Montra's live official contract addresses directly against pinned Registry 0xF1E2...2aa7."""
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._registry_cache and self._registry_cache[0] > now:
+                return self._registry_cache[1]
+
+        calls = [
+            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeFactory")),
+            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeZap")),
+            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("poolManager")),
+        ]
+        batch_res = self.batch([
+            ("eth_blockNumber", []),
+            ("eth_gasPrice", []),
+            ("eth_call", [{"to": MULTICALL3_ADDRESS, "data": encode_aggregate3(calls)}, "latest"]),
+        ])
+        block_num = int(batch_res[0].get("result", "0x0"), 16)
+        gas_wei = int(batch_res[1].get("result", "0x0"), 16)
+        mc_res = decode_aggregate3_result(batch_res[2].get("result", "0x"))
+
+        def _extract_addr(idx: int) -> str:
+            if idx < len(mc_res) and mc_res[idx][0] and len(mc_res[idx][1]) >= 32:
+                return checksum_address("0x" + mc_res[idx][1][-20:].hex())
+            return ZERO_ADDRESS
+
+        factory = _extract_addr(0)
+        zap = _extract_addr(1)
+        pool_manager = _extract_addr(2)
+
+        verified = {
+            "chainId": ELYSIUM_CHAIN_ID,
+            "chainName": "Elysium Mainnet",
+            "rpcUrl": ELYSIUM_RPC_URL,
+            "explorerUrl": ELYSIUM_EXPLORER_URL,
+            "blockNumber": block_num,
+            "gasPriceGwei": round(gas_wei / 1e9, 4),
+            "registry": MONTRA_REGISTRY_ADDRESS,
+            "multicall3": MULTICALL3_ADDRESS,
+            "compositeFactory": factory,
+            "compositeZap": zap,
+            "poolManager": pool_manager,
+            "whype": WHYPE_ADDRESS,
+            "verifiedOnChain": (
+                factory.lower() != ZERO_ADDRESS
+                and zap.lower() != ZERO_ADDRESS
+                and pool_manager.lower() != ZERO_ADDRESS
+            ),
+            "checkedAt": int(time.time()),
+        }
+        with self._lock:
+            self._registry_cache = (now + 30.0, verified)
+        return verified
+
+    def scan_wallet_composites(self, wallet: str, composite_addresses: list[str]) -> dict[str, Any]:
+        """Scan native HYPE + all Montra composite balances + live on-chain previewRedeem in 2 fast RPC calls."""
+        norm_wallet = normalize_address(wallet)
+        bal_calls = [(addr, True, encode_balance_of(norm_wallet)) for addr in composite_addresses]
+
+        batch_res = self.batch([
+            ("eth_blockNumber", []),
+            ("eth_getBalance", [norm_wallet, "latest"]),
+            ("eth_call", [{"to": MULTICALL3_ADDRESS, "data": encode_aggregate3(bal_calls)}, "latest"]),
+        ])
+        block_num = int(batch_res[0].get("result", "0x0"), 16)
+        hype_wei = int(batch_res[1].get("result", "0x0"), 16)
+        bal_decoded = decode_aggregate3_result(batch_res[2].get("result", "0x"))
+
+        held_balances: dict[str, int] = {}
+        for addr, (ok, raw) in zip(composite_addresses, bal_decoded):
+            if ok and len(raw) >= 32:
+                bal = int.from_bytes(raw[:32], "big")
+                if bal > 0:
+                    held_balances[addr.lower()] = bal
+
+        # Second batch: for every held composite, call on-chain previewRedeem(bal), assets(), claimMask()
+        redeem_map: dict[str, dict[str, Any]] = {}
+        if held_balances:
+            held_addrs = list(held_balances.keys())
+            detail_calls: list[tuple[str, bool, bytes]] = []
+            for addr in held_addrs:
+                detail_calls.append((addr, True, encode_preview_redeem(held_balances[addr])))
+                detail_calls.append((addr, True, SEL_ASSETS))
+                detail_calls.append((addr, True, SEL_CLAIM_MASK))
+            detail_res = self.aggregate3(detail_calls)
+            for idx, addr in enumerate(held_addrs):
+                ok_pr, raw_pr = detail_res[idx * 3]
+                ok_as, raw_as = detail_res[idx * 3 + 1]
+                ok_cm, raw_cm = detail_res[idx * 3 + 2]
+                redeem_map[addr] = {
+                    "balanceWei": held_balances[addr],
+                    "previewAmountsWei": decode_uint256_array(raw_pr) if ok_pr else [],
+                    "assets": decode_address_array(raw_as) if ok_as else [],
+                    "claimMask": int.from_bytes(raw_cm[:32], "big") if (ok_cm and len(raw_cm) >= 32) else 0,
+                }
+
+        return {
+            "wallet": checksum_address(norm_wallet),
+            "blockNumber": block_num,
+            "nativeHypeWei": hype_wei,
+            "nativeHype": hype_wei / 1e18,
+            "scannedCount": len(composite_addresses),
+            "holdings": redeem_map,
+        }
+
+    def check_harvest_bits(self, composite: str, claim_mask: int) -> dict[str, Any]:
+        """Dry-run harvest(1 << i) via Multicall3 eth_call so users never hit a reverting leg."""
+        norm = normalize_address(composite)
+        bits = [i for i in range(16) if (claim_mask >> i) & 1]
+        if not bits:
+            return {"claimMask": 0, "safeMask": 0, "healthyBits": [], "revertingBits": []}
+
+        calls = [(norm, True, SEL_HARVEST + enc_uint256(1 << b)) for b in bits]
+        res = self.aggregate3(calls)
+        healthy: list[int] = []
+        reverting: list[int] = []
+        safe_mask = 0
+        for b, (ok, _) in zip(bits, res):
+            if ok:
+                healthy.append(b)
+                safe_mask |= 1 << b
+            else:
+                reverting.append(b)
+        return {
+            "claimMask": claim_mask,
+            "safeMask": safe_mask,
+            "healthyBits": healthy,
+            "revertingBits": reverting,
+        }
+
+    def verify_is_composite(self, factory: str, composite: str) -> bool:
+        res = self.call(
+            "eth_call",
+            [{"to": normalize_address(factory), "data": "0x" + encode_is_composite(composite).hex()}, "latest"],
+        )
+        raw = bytes.fromhex(res[2:] if res and res.startswith("0x") else "")
+        return bool(len(raw) >= 32 and int.from_bytes(raw[:32], "big") != 0)

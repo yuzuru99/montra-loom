@@ -1,0 +1,1273 @@
+"""Core analytics, look-through decomposition, anti-overlap optimizer & live guard for Montra Loom."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .montra_client import MontraClient
+from .rpc_engine import (
+    ELYSIUM_EXPLORER_URL,
+    WHYPE_ADDRESS,
+    ElysiumRPC,
+    checksum_address,
+    encode_harvest,
+    encode_preview_redeem,
+    encode_redeem,
+    encode_zap_in,
+    decode_uint256_array,
+    normalize_address,
+    SEL_ASSETS,
+    decode_address_array,
+)
+
+NY_TZ = ZoneInfo("America/New_York")
+DYNAMIC_FEE_FLAG = 8388608  # 0x800000 Uniswap v4 dynamic fee hook flag
+
+# Token asset-class helpers
+STABLE_SYMBOLS = {"USDC", "USDT", "DAI", "USDE", "USDS", "FEUSD"}
+EQUITY_PREFIXES = ("EQ", "wSPY", "wQQQ", "wNVDA", "wAAPL", "wMSFT", "wTSLA", "wAMZN", "wGOOG", "wMETA")
+
+# Well-known NYSE/NASDAQ full-day holidays in Dec 2026 / Jan 2027
+US_HOLIDAYS = {
+    (2026, 12, 25),
+    (2027, 1, 1),
+}
+
+
+def classify_asset(symbol: str) -> str:
+    sym = (symbol or "").strip()
+    upper = sym.upper()
+    if upper in STABLE_SYMBOLS:
+        return "Stablecoin"
+    if sym.startswith(EQUITY_PREFIXES) or (sym.startswith("w") and sym.endswith("x") and len(sym) >= 4):
+        return "US Equity / Private Tech"
+    return "Crypto / Elysium"
+
+
+def is_equity_symbol(symbol: str) -> bool:
+    return classify_asset(symbol) == "US Equity / Private Tech"
+
+
+def get_us_market_status(now_utc: datetime | None = None) -> dict[str, Any]:
+    """Return accurate NYSE/NASDAQ trading hours status so users know when stock-backed spreads widen."""
+    dt_utc = now_utc or datetime.now(timezone.utc)
+    dt_ny = dt_utc.astimezone(NY_TZ)
+    weekday = dt_ny.weekday()  # 0=Mon .. 6=Sun
+    date_key = (dt_ny.year, dt_ny.month, dt_ny.day)
+    minutes = dt_ny.hour * 60 + dt_ny.minute
+
+    if weekday >= 5 or date_key in US_HOLIDAYS:
+        status = "closed"
+        label = "US Equity Markets Closed"
+        detail = "Weekend or US holiday — equity-backed composites (MEGACAP, ELON, COMPUTE) rely on off-hours books and may show wider spreads."
+    elif 9 * 60 + 30 <= minutes < 16 * 60:
+        status = "open"
+        label = "US Equity Markets Open"
+        detail = "Regular NYSE/NASDAQ session (09:30–16:00 ET) — stock leg liquidity is active."
+    elif 4 * 60 <= minutes < 9 * 60 + 30:
+        status = "extended"
+        label = "US Pre-Market Session"
+        detail = "Pre-market hours (04:00–09:30 ET) — stock-backed composite spreads can widen before 09:30 ET open."
+    elif 16 * 60 <= minutes < 20 * 60:
+        status = "extended"
+        label = "US After-Hours Session"
+        detail = "After-hours trading (16:00–20:00 ET) — stock-backed composite books may be thinner than regular hours."
+    else:
+        status = "closed"
+        label = "US Equity Markets Closed"
+        detail = "Overnight hours (ET) — stock-backed composites (MEGACAP, ELON, COMPUTE) may carry wider spreads until 09:30 ET."
+
+    return {
+        "status": status,
+        "label": label,
+        "detail": detail,
+        "nyTime": dt_ny.strftime("%a %H:%M %Z"),
+        "isRegularOpen": status == "open",
+    }
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _wei_to_float(val: Any, decimals: int = 18) -> float:
+    if val is None:
+        return 0.0
+    try:
+        return int(str(val)) / (10**decimals)
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _compute_hype_usd(composites: list[dict[str, Any]]) -> float:
+    for c in composites:
+        val = c.get("value") or {}
+        usd = _safe_float(val.get("usd"))
+        hype = _safe_float(val.get("hype"))
+        if usd > 0 and hype > 0:
+            return usd / hype
+    return 0.0
+
+
+def _symbol_collision_map(composites: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter((c.get("symbol") or "").strip().upper() for c in composites)
+    return {k: v for k, v in counts.items() if k and v > 1}
+
+
+def _summarize_composite(c: dict[str, Any], collisions: dict[str, int]) -> dict[str, Any]:
+    val = c.get("value") or {}
+    pool = c.get("pool") or {}
+    legs = c.get("legs") or []
+    rewards = c.get("rewardsInside") or []
+    stranded = c.get("stranded") or []
+    sym = c.get("symbol") or ""
+
+    has_equity = any(is_equity_symbol(l.get("symbol", "")) for l in legs)
+    rewards_usd = sum(_safe_float(r.get("usd")) for r in rewards)
+    depth_hype = _wei_to_float(pool.get("depthHype"), 18) if pool.get("depthHype") else 0.0
+    reserve_hype = _wei_to_float(pool.get("reserveHype"), 18) if pool.get("reserveHype") else 0.0
+    vol24_hype = _wei_to_float(pool.get("volume24hHype"), 18) if pool.get("volume24hHype") else 0.0
+    premium_bps = pool.get("premiumBps")
+
+    flags: list[str] = []
+    if stranded:
+        flags.append("stranded_rewards")
+    if collisions.get(sym.upper(), 0) > 1 and not c.get("byMontra"):
+        flags.append("duplicate_symbol")
+    if c.get("inKindOnly"):
+        flags.append("in_kind_only")
+    elif depth_hype < 1.0:
+        flags.append("thin_pool")
+    if rewards_usd > 0:
+        flags.append("accruing_rewards")
+    if has_equity:
+        flags.append("us_equity_legs")
+
+    return {
+        "address": c["address"].lower(),
+        "name": c.get("name") or sym,
+        "symbol": sym,
+        "byMontra": bool(c.get("byMontra")),
+        "heldUsd": round(_safe_float(c.get("heldUsd")), 2),
+        "holders": int(c.get("holders") or 0),
+        "navUsd": round(_safe_float(val.get("usd")), 4),
+        "navHype": round(_safe_float(val.get("hype")), 6),
+        "hypercoreUsd": round(_safe_float((val.get("hypercore") or {}).get("usd")), 4)
+        if val.get("hypercore")
+        else None,
+        "change24hPct": round(_safe_float(val.get("change24hPct")), 2)
+        if val.get("change24hPct") is not None
+        else None,
+        "change30dPct": round(_safe_float(c.get("change30dPct")), 2)
+        if c.get("change30dPct") is not None
+        else None,
+        "poolPriceHype": round(_safe_float(pool.get("price")), 6) if pool.get("price") else None,
+        "premiumBps": round(float(premium_bps), 1) if premium_bps is not None else None,
+        "depthHype": round(depth_hype, 3),
+        "reserveHype": round(reserve_hype, 3),
+        "volume24hHype": round(vol24_hype, 3),
+        "inKindOnly": bool(c.get("inKindOnly")),
+        "strandedCount": len(stranded),
+        "rewardsInsideUsd": round(rewards_usd, 6),
+        "rewardsInsideCount": len(rewards),
+        "hasEquityLegs": has_equity,
+        "flags": flags,
+        "legs": [
+            {
+                "address": (l.get("address") or "").lower(),
+                "symbol": l.get("symbol") or "",
+                "kind": l.get("kind") or "",
+                "weightPct": round(_safe_float(l.get("weightBps")) / 100.0, 2),
+                "assetClass": classify_asset(l.get("symbol") or ""),
+            }
+            for l in legs
+        ],
+        "montraUrl": f"https://composites.montramarkets.xyz/c/{c['address'].lower()}",
+    }
+
+
+def _compute_exposure_metrics(
+    basket_weights: dict[str, float],
+    flagship_by_sym: dict[str, dict[str, Any]],
+    total_usd: float = 100.0,
+) -> dict[str, Any]:
+    """Decompose a basket weight map (sum ~ 1.0) into true underlying assets, overlap, and HHI."""
+    token_usd: dict[str, float] = defaultdict(float)
+    token_addr: dict[str, str] = {}
+    token_sources: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for sym, w in basket_weights.items():
+        if w <= 1e-9 or sym not in flagship_by_sym:
+            continue
+        comp = flagship_by_sym[sym]
+        basket_usd = total_usd * w
+        for leg in comp["legs"]:
+            leg_sym = leg["symbol"]
+            leg_frac = leg["weightPct"] / 100.0
+            part_usd = basket_usd * leg_frac
+            token_usd[leg_sym] += part_usd
+            token_addr[leg_sym] = leg["address"]
+            token_sources[leg_sym].append({
+                "composite": sym,
+                "sharePct": round((part_usd / total_usd) * 100.0, 2) if total_usd > 0 else 0.0,
+                "usd": round(part_usd, 2),
+            })
+
+    rows: list[dict[str, Any]] = []
+    hhi = 0.0
+    overlap_pct = 0.0
+    overlapping_tokens: list[dict[str, Any]] = []
+    class_totals: dict[str, float] = defaultdict(float)
+
+    for leg_sym, usd_val in sorted(token_usd.items(), key=lambda x: -x[1]):
+        pct = (usd_val / total_usd) * 100.0 if total_usd > 0 else 0.0
+        srcs = sorted(token_sources[leg_sym], key=lambda x: -x["sharePct"])
+        is_overlap = len(srcs) >= 2
+        hhi += pct * pct
+        asset_class = classify_asset(leg_sym)
+        class_totals[asset_class] += pct
+        row = {
+            "symbol": leg_sym,
+            "address": token_addr.get(leg_sym, ""),
+            "assetClass": asset_class,
+            "usd": round(usd_val, 2),
+            "sharePct": round(pct, 2),
+            "isOverlap": is_overlap,
+            "sourceCount": len(srcs),
+            "sources": srcs,
+        }
+        rows.append(row)
+        if is_overlap:
+            overlap_pct += pct
+            overlapping_tokens.append(row)
+
+    effective_assets = round(10000.0 / hhi, 2) if hhi > 0 else 0.0
+    max_single = rows[0] if rows else {"symbol": "-", "sharePct": 0.0}
+
+    return {
+        "underlying": rows,
+        "uniqueAssets": len(rows),
+        "hhi": round(hhi, 1),
+        "effectiveAssets": effective_assets,
+        "maxSingleSymbol": max_single["symbol"],
+        "maxSinglePct": max_single["sharePct"],
+        "overlapCount": len(overlapping_tokens),
+        "overlapSharePct": round(overlap_pct, 2),
+        "overlappingTokens": overlapping_tokens,
+        "classBreakdown": {k: round(v, 2) for k, v in sorted(class_totals.items(), key=lambda x: -x[1])},
+    }
+
+
+class LoomEngine:
+    """High-level orchestration layer for Montra Loom."""
+
+    def __init__(self, client: MontraClient | None = None, rpc: ElysiumRPC | None = None) -> None:
+        self.client = client or MontraClient()
+        self.rpc = rpc or ElysiumRPC()
+        self._public_wallets_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+    def _get_curated_public_wallets(
+        self,
+        flagships: list[dict[str, Any]],
+        pool_manager: str,
+    ) -> list[dict[str, Any]]:
+        """Discover real public mainnet wallets for OPTIONAL user-clicked read-only inspection."""
+        now = time.monotonic()
+        if self._public_wallets_cache and self._public_wallets_cache[0] > now:
+            return self._public_wallets_cache[1]
+
+        excluded = {
+            pool_manager.lower(),
+            "0x000000000000000000000000000000000000dead",
+            "0x0000000000000000000000000000000000000000",
+        }
+        wallet_baskets: dict[str, list[str]] = defaultdict(list)
+        wallet_tags: dict[str, str] = {}
+
+        for c in flagships:
+            try:
+                res = self.client.get_holders(c["address"], limit=20)
+                items = res.get("holders") if isinstance(res, dict) else res
+                for row in (items or []):
+                    addr = (row.get("address") or "").lower()
+                    if not addr or addr in excluded:
+                        continue
+                    pct = _safe_float(row.get("sharePct") or row.get("pct"))
+                    bal_raw = _safe_float(row.get("shares") or row.get("balance"))
+                    if pct <= 0 and bal_raw <= 0 and not row.get("label"):
+                        continue
+                    if c["symbol"] not in wallet_baskets[addr]:
+                        wallet_baskets[addr].append(c["symbol"])
+                    if row.get("label") and addr not in wallet_tags:
+                        wallet_tags[addr] = str(row["label"])
+            except Exception:
+                continue
+
+        ranked = sorted(
+            wallet_baskets.items(),
+            key=lambda kv: (len(kv[1]), 1 if kv[0] in wallet_tags else 0),
+            reverse=True,
+        )
+        curated: list[dict[str, Any]] = []
+        for addr, syms in ranked[:4]:
+            tag = wallet_tags.get(addr)
+            if tag == "creator":
+                label = f"Montra Creator ({len(syms)} baskets)"
+            elif len(syms) >= 2:
+                label = f"Multi-Basket Holder ({len(syms)} baskets)"
+            else:
+                label = f"Public Holder ({syms[0]})"
+            curated.append({
+                "address": checksum_address(addr),
+                "short": f"{addr[:6]}…{addr[-4:]}",
+                "label": label,
+                "baskets": syms,
+            })
+
+        self._public_wallets_cache = (now + 120.0, curated)
+        return curated
+
+    def get_overview(self) -> dict[str, Any]:
+        """Default unconnected landing data: real live flagships, structural overlap, market hours & registry."""
+        composites = self.client.list_all_composites(show="all")
+        registry = self.rpc.get_verified_registry()
+        collisions = _symbol_collision_map(composites)
+        hype_usd = _compute_hype_usd(composites)
+        market_hours = get_us_market_status()
+
+        summaries = [_summarize_composite(c, collisions) for c in composites]
+        flagships = [s for s in summaries if s["byMontra"]]
+        flagship_by_sym = {s["symbol"]: s for s in flagships}
+
+        # Pairwise overlap matrix across Montra flagships
+        pairwise: list[dict[str, Any]] = []
+        for i in range(len(flagships)):
+            for j in range(i + 1, len(flagships)):
+                a, b = flagships[i], flagships[j]
+                legs_a = {l["symbol"]: l["weightPct"] for l in a["legs"]}
+                legs_b = {l["symbol"]: l["weightPct"] for l in b["legs"]}
+                shared = sorted(set(legs_a) & set(legs_b))
+                if shared:
+                    pairwise.append({
+                        "pair": [a["symbol"], b["symbol"]],
+                        "sharedTokens": [
+                            {
+                                "symbol": tok,
+                                "weightInA": legs_a[tok],
+                                "weightInB": legs_b[tok],
+                                "combinedAvgPct": round((legs_a[tok] + legs_b[tok]) / 2.0, 2),
+                            }
+                            for tok in shared
+                        ],
+                    })
+
+        # Baseline: equal-weight 25/25/25/25 across all 4 flagships
+        equal_weights = {s["symbol"]: 1.0 / len(flagships) for s in flagships} if flagships else {}
+        equal_baseline = _compute_exposure_metrics(equal_weights, flagship_by_sym, total_usd=1000.0)
+
+        # Stats across entire 45-composite ecosystem
+        total_held_usd = sum(s["heldUsd"] for s in summaries)
+        flagship_held_usd = sum(s["heldUsd"] for s in flagships)
+        stranded_list = [s for s in summaries if s["strandedCount"] > 0]
+        accruing_list = [s for s in summaries if s["rewardsInsideUsd"] > 0]
+
+        public_wallets = self._get_curated_public_wallets(flagships, registry["poolManager"])
+
+        return {
+            "registry": registry,
+            "marketHours": market_hours,
+            "hypeUsd": round(hype_usd, 4),
+            "ecosystem": {
+                "totalComposites": len(summaries),
+                "flagshipCount": len(flagships),
+                "totalHeldUsd": round(total_held_usd, 2),
+                "flagshipSharePct": round((flagship_held_usd / total_held_usd) * 100.0, 1)
+                if total_held_usd > 0
+                else 0.0,
+                "strandedCount": len(stranded_list),
+                "accruingRewardsCount": len(accruing_list),
+                "duplicateSymbolGroups": len(collisions),
+            },
+            "flagships": flagships,
+            "pairwiseOverlap": pairwise,
+            "equalSplitBaseline": equal_baseline,
+            "publicWallets": public_wallets,
+            "allComposites": summaries,
+        }
+
+    def analyze_wallet(self, wallet_address: str) -> dict[str, Any]:
+        """Real on-chain Multicall3 + previewRedeem look-through portfolio & overlap X-Ray."""
+        norm_wallet = normalize_address(wallet_address)
+        composites = self.client.list_all_composites(show="all")
+        registry = self.rpc.get_verified_registry()
+        collisions = _symbol_collision_map(composites)
+        hype_usd = _compute_hype_usd(composites)
+        market_hours = get_us_market_status()
+
+        by_addr = {c["address"].lower(): c for c in composites}
+        all_addrs = list(by_addr.keys())
+        scan = self.rpc.scan_wallet_composites(norm_wallet, all_addrs)
+
+        positions: list[dict[str, Any]] = []
+        token_totals: dict[str, dict[str, Any]] = {}
+        total_portfolio_usd = 0.0
+        total_rewards_usd = 0.0
+        warnings: list[dict[str, str]] = []
+
+        for comp_addr, chain_data in scan["holdings"].items():
+            meta = by_addr.get(comp_addr)
+            if not meta:
+                continue
+            detail = self.client.get_composite(comp_addr)
+            summary = _summarize_composite(meta, collisions)
+
+            bal_wei = chain_data["balanceWei"]
+            shares = bal_wei / 1e18
+            total_supply = _wei_to_float(meta.get("supply"), 18)
+            ownership_pct = (shares / total_supply) * 100.0 if total_supply > 0 else 0.0
+
+            # Match on-chain previewRedeem(balance) against recipe[] metadata
+            recipe = detail.get("recipe") or []
+            recipe_by_addr = {r["address"].lower(): r for r in recipe}
+            onchain_assets = [a.lower() for a in chain_data.get("assets") or []]
+            onchain_amounts = chain_data.get("previewAmountsWei") or []
+
+            leg_breakdowns: list[dict[str, Any]] = []
+            pos_usd_from_legs = 0.0
+
+            if onchain_assets and len(onchain_assets) == len(onchain_amounts):
+                for asset_addr, raw_amt in zip(onchain_assets, onchain_amounts):
+                    rec = recipe_by_addr.get(asset_addr, {})
+                    dec = int(rec.get("decimals") or 18)
+                    sym = rec.get("symbol") or asset_addr[:8]
+                    unit_usd = _safe_float(rec.get("usd"))
+                    units = raw_amt / (10**dec)
+                    val_usd = units * unit_usd
+                    pos_usd_from_legs += val_usd
+                    leg_breakdowns.append({
+                        "address": asset_addr,
+                        "symbol": sym,
+                        "decimals": dec,
+                        "units": round(units, 6),
+                        "usd": round(val_usd, 4),
+                        "assetClass": classify_asset(sym),
+                        "source": "onchain_previewRedeem",
+                    })
+            else:
+                # Fallback if previewRedeem reverted (e.g. reentrancy/broken edge case)
+                pos_usd_fallback = shares * summary["navUsd"]
+                pos_usd_from_legs = pos_usd_fallback
+                for leg in summary["legs"]:
+                    part_usd = pos_usd_fallback * (leg["weightPct"] / 100.0)
+                    leg_breakdowns.append({
+                        "address": leg["address"],
+                        "symbol": leg["symbol"],
+                        "decimals": 18,
+                        "units": None,
+                        "usd": round(part_usd, 4),
+                        "assetClass": leg["assetClass"],
+                        "source": "api_weight_fallback",
+                    })
+
+            pos_usd = pos_usd_from_legs if pos_usd_from_legs > 0 else shares * summary["navUsd"]
+            pos_hype = pos_usd / hype_usd if hype_usd > 0 else 0.0
+            total_portfolio_usd += pos_usd
+
+            # Wallet's pro-rata share of rewardsInside
+            pos_rewards_usd = summary["rewardsInsideUsd"] * shares
+            total_rewards_usd += pos_rewards_usd
+
+            # Check harvest safety on-chain if claimMask != 0
+            claim_mask = int(chain_data.get("claimMask") or 0)
+            harvest_check = (
+                self.rpc.check_harvest_bits(comp_addr, claim_mask)
+                if claim_mask > 0
+                else {"claimMask": 0, "safeMask": 0, "healthyBits": [], "revertingBits": []}
+            )
+
+            # Accumulate true underlying across all positions
+            for leg in leg_breakdowns:
+                key = leg["symbol"]
+                if key not in token_totals:
+                    token_totals[key] = {
+                        "symbol": key,
+                        "address": leg["address"],
+                        "assetClass": leg["assetClass"],
+                        "units": 0.0,
+                        "hasExactUnits": True,
+                        "usd": 0.0,
+                        "sources": [],
+                    }
+                if leg["units"] is None:
+                    token_totals[key]["hasExactUnits"] = False
+                else:
+                    token_totals[key]["units"] += leg["units"]
+                token_totals[key]["usd"] += leg["usd"]
+                token_totals[key]["sources"].append({
+                    "composite": summary["symbol"],
+                    "compositeAddress": comp_addr,
+                    "usd": round(leg["usd"], 2),
+                })
+
+            if summary["strandedCount"] > 0:
+                warnings.append({
+                    "severity": "high",
+                    "title": f"{summary['symbol']} has permanently stranded reward legs",
+                    "detail": "Its immutable claimMask missed a launch reward leg at creation. Your underlying shares can still be redeemed normally.",
+                })
+            if harvest_check["revertingBits"]:
+                warnings.append({
+                    "severity": "medium",
+                    "title": f"{summary['symbol']} has a reverting harvest leg",
+                    "detail": "Montra Loom automatically excludes broken bits from the Harvest transaction so healthy reward legs still clear.",
+                })
+
+            positions.append({
+                "address": checksum_address(comp_addr),
+                "symbol": summary["symbol"],
+                "name": summary["name"],
+                "byMontra": summary["byMontra"],
+                "shares": round(shares, 6),
+                "sharesWei": str(bal_wei),
+                "ownershipPct": round(ownership_pct, 4),
+                "navUsd": summary["navUsd"],
+                "valueUsd": round(pos_usd, 2),
+                "valueHype": round(pos_hype, 4),
+                "portfolioPct": 0.0,  # filled after total sum
+                "rewardsUsd": round(pos_rewards_usd, 4),
+                "claimMask": claim_mask,
+                "safeHarvestMask": harvest_check["safeMask"],
+                "canHarvest": harvest_check["safeMask"] > 0,
+                "hasEquityLegs": summary["hasEquityLegs"],
+                "flags": summary["flags"],
+                "legs": leg_breakdowns,
+                "montraUrl": summary["montraUrl"],
+            })
+
+        positions.sort(key=lambda x: -x["valueUsd"])
+        for p in positions:
+            p["portfolioPct"] = round((p["valueUsd"] / total_portfolio_usd) * 100.0, 2) if total_portfolio_usd > 0 else 0.0
+
+        # Build look-through underlying table + overlap & HHI metrics
+        underlying: list[dict[str, Any]] = []
+        overlapping_tokens: list[dict[str, Any]] = []
+        hhi = 0.0
+        overlap_share_pct = 0.0
+        class_totals: dict[str, float] = defaultdict(float)
+
+        for sym, row in sorted(token_totals.items(), key=lambda x: -x[1]["usd"]):
+            share_pct = (row["usd"] / total_portfolio_usd) * 100.0 if total_portfolio_usd > 0 else 0.0
+            hhi += share_pct * share_pct
+            class_totals[row["assetClass"]] += share_pct
+            for s in row["sources"]:
+                s["sharePct"] = round((s["usd"] / total_portfolio_usd) * 100.0, 2) if total_portfolio_usd > 0 else 0.0
+            row["sources"].sort(key=lambda x: -x["sharePct"])
+            is_overlap = len(row["sources"]) >= 2
+            item = {
+                "symbol": sym,
+                "address": checksum_address(row["address"]) if row["address"] else "",
+                "assetClass": row["assetClass"],
+                "units": round(row["units"], 6) if row["hasExactUnits"] else None,
+                "usd": round(row["usd"], 2),
+                "hype": round(row["usd"] / hype_usd, 4) if hype_usd > 0 else 0.0,
+                "sharePct": round(share_pct, 2),
+                "isOverlap": is_overlap,
+                "sourceCount": len(row["sources"]),
+                "sources": row["sources"],
+            }
+            underlying.append(item)
+            if is_overlap:
+                overlap_share_pct += share_pct
+                overlapping_tokens.append(item)
+
+        effective_assets = round(10000.0 / hhi, 2) if hhi > 0 else 0.0
+        equity_pct = round(class_totals.get("US Equity / Private Tech", 0.0), 2)
+
+        if overlapping_tokens and overlap_share_pct >= 25.0:
+            top_names = " + ".join(t["symbol"] for t in overlapping_tokens[:2])
+            warnings.append({
+                "severity": "medium",
+                "title": f"Hidden overlap: {top_names} account for {round(overlap_share_pct, 1)}% of this portfolio",
+                "detail": "Multiple composites in this wallet hold the same underlying tokens. Use Mix & Zap to balance new HYPE away from doubled exposure.",
+            })
+        if equity_pct > 0 and not market_hours["isRegularOpen"]:
+            warnings.append({
+                "severity": "info",
+                "title": f"{equity_pct}% of holdings are US equity-backed ({market_hours['label']})",
+                "detail": market_hours["detail"],
+            })
+
+        return {
+            "wallet": scan["wallet"],
+            "blockNumber": scan["blockNumber"],
+            "scannedComposites": scan["scannedCount"],
+            "nativeHype": round(scan["nativeHype"], 4),
+            "nativeHypeUsd": round(scan["nativeHype"] * hype_usd, 2),
+            "hypeUsd": round(hype_usd, 4),
+            "totalPortfolioUsd": round(total_portfolio_usd, 2),
+            "totalPortfolioHype": round(total_portfolio_usd / hype_usd, 4) if hype_usd > 0 else 0.0,
+            "totalRewardsUsd": round(total_rewards_usd, 4),
+            "positionCount": len(positions),
+            "uniqueUnderlying": len(underlying),
+            "hhi": round(hhi, 1),
+            "effectiveAssets": effective_assets,
+            "overlapCount": len(overlapping_tokens),
+            "overlapSharePct": round(overlap_share_pct, 2),
+            "classBreakdown": {k: round(v, 2) for k, v in sorted(class_totals.items(), key=lambda x: -x[1])},
+            "marketHours": market_hours,
+            "registry": registry,
+            "positions": positions,
+            "underlying": underlying,
+            "overlappingTokens": overlapping_tokens,
+            "warnings": warnings,
+        }
+
+    def plan_mix(
+        self,
+        budget_hype: float,
+        mode: str = "anti_overlap",
+        custom_weights: dict[str, float] | None = None,
+        wallet_address: str | None = None,
+        slippage_bps: int = 150,
+    ) -> dict[str, Any]:
+        """Compute HHI-minimizing anti-overlap HYPE split across Montra's verified liquid flagships."""
+        budget_hype = max(0.1, min(100000.0, float(budget_hype)))
+        slippage_bps = max(25, min(1000, int(slippage_bps)))
+
+        composites = self.client.list_all_composites(show="all")
+        registry = self.rpc.get_verified_registry()
+        collisions = _symbol_collision_map(composites)
+        hype_usd = _compute_hype_usd(composites)
+        market_hours = get_us_market_status()
+        budget_usd = budget_hype * hype_usd
+
+        # Eligible: verified Montra flagships with non-stranded, trusted NAV
+        flagships = [_summarize_composite(c, collisions) for c in composites if c.get("byMontra")]
+        flagships.sort(key=lambda x: ["BEDROCK", "MEGACAP", "COMPUTE", "ELON"].index(x["symbol"]) if x["symbol"] in ("BEDROCK", "MEGACAP", "COMPUTE", "ELON") else 99)
+        by_sym = {f["symbol"]: f for f in flagships}
+        syms = [f["symbol"] for f in flagships]
+
+        # Optional existing holdings from wallet (so Mix Planner rebalances ON TOP of what user already holds!)
+        existing_usd_by_token: dict[str, float] = defaultdict(float)
+        existing_total_usd = 0.0
+        existing_wallet_summary: dict[str, Any] | None = None
+
+        if wallet_address and wallet_address.strip():
+            w_report = self.analyze_wallet(wallet_address)
+            existing_total_usd = w_report["totalPortfolioUsd"]
+            for u in w_report["underlying"]:
+                existing_usd_by_token[u["symbol"]] += u["usd"]
+            existing_wallet_summary = {
+                "wallet": w_report["wallet"],
+                "existingUsd": w_report["totalPortfolioUsd"],
+                "beforeHhi": w_report["hhi"],
+                "beforeOverlapSharePct": w_report["overlapSharePct"],
+                "beforeMaxSingleSymbol": w_report["underlying"][0]["symbol"] if w_report["underlying"] else "-",
+                "beforeMaxSinglePct": w_report["underlying"][0]["sharePct"] if w_report["underlying"] else 0.0,
+            }
+
+        def evaluate_weights(w_map: dict[str, float]) -> tuple[float, dict[str, Any]]:
+            """Score combined portfolio (existing + new budget) by HHI + equity/crypto profile fit."""
+            comb_usd: dict[str, float] = defaultdict(float, existing_usd_by_token)
+            comb_total = existing_total_usd + budget_usd
+            for sym, w in w_map.items():
+                if w <= 0 or sym not in by_sym:
+                    continue
+                alloc_usd = budget_usd * w
+                for leg in by_sym[sym]["legs"]:
+                    comb_usd[leg["symbol"]] += alloc_usd * (leg["weightPct"] / 100.0)
+
+            hhi = 0.0
+            crypto_pct = 0.0
+            equity_pct = 0.0
+            max_pct = 0.0
+            for tok, u_usd in comb_usd.items():
+                pct = (u_usd / comb_total) * 100.0 if comb_total > 0 else 0.0
+                hhi += pct * pct
+                max_pct = max(max_pct, pct)
+                if is_equity_symbol(tok):
+                    equity_pct += pct
+                else:
+                    crypto_pct += pct
+            return hhi, {"cryptoPct": crypto_pct, "equityPct": equity_pct, "maxPct": max_pct}
+
+        # Optimize weights across the 4 flagships using a clean 5%-step simplex grid
+        chosen_weights: dict[str, float] = {}
+        if mode == "custom" and custom_weights:
+            raw_sum = sum(max(0.0, float(custom_weights.get(s, 0.0))) for s in syms)
+            if raw_sum <= 0:
+                chosen_weights = {s: 1.0 / len(syms) for s in syms}
+            else:
+                chosen_weights = {s: max(0.0, float(custom_weights.get(s, 0.0))) / raw_sum for s in syms}
+        else:
+            best_score = float("inf")
+            best_w: dict[str, float] = {s: 1.0 / len(syms) for s in syms}
+            steps = 20  # 5% increments -> 1,771 exact simplex points for 4 flagships
+            for i in range(steps + 1):
+                for j in range(steps + 1 - i):
+                    for k in range(steps + 1 - i - j):
+                        m = steps - i - j - k
+                        cand = {
+                            syms[0]: i / steps,
+                            syms[1]: j / steps,
+                            syms[2]: k / steps,
+                            syms[3]: m / steps,
+                        } if len(syms) == 4 else {s: 1.0 / len(syms) for s in syms}
+
+                        hhi, stats = evaluate_weights(cand)
+                        # Apply theme constraints gently so optimizer minimizes HHI inside user's preference
+                        penalty = 0.0
+                        if mode == "balanced":
+                            # Target ~50% crypto / ~50% equities
+                            penalty = ((stats["cryptoPct"] - 50.0) ** 2) * 0.9
+                        elif mode == "crypto_core":
+                            if stats["cryptoPct"] < 55.0:
+                                penalty = ((55.0 - stats["cryptoPct"]) ** 2) * 3.0
+                        elif mode == "ai_tech":
+                            if stats["equityPct"] < 70.0:
+                                penalty = ((70.0 - stats["equityPct"]) ** 2) * 3.0
+                        # Small nudge to avoid micro 5% dust allocations if unnecessary
+                        dust = sum(1 for v in cand.values() if 0 < v < 0.10) * 18.0
+                        score = hhi + penalty + dust
+                        if score < best_score:
+                            best_score = score
+                            best_w = cand
+            chosen_weights = best_w
+
+        # Metrics for new money alone, naive equal split, and combined post-rebalance portfolio
+        naive_weights = {s: 1.0 / len(syms) for s in syms}
+        naive_metrics = _compute_exposure_metrics(naive_weights, by_sym, total_usd=budget_usd)
+        planned_new_metrics = _compute_exposure_metrics(chosen_weights, by_sym, total_usd=budget_usd)
+
+        # Combined after-purchase underlying (existing wallet + planned new split)
+        combined_rows: list[dict[str, Any]] = []
+        comb_map: dict[str, dict[str, Any]] = {}
+        comb_total = existing_total_usd + budget_usd
+        for tok, u_usd in existing_usd_by_token.items():
+            comb_map[tok] = {
+                "symbol": tok,
+                "assetClass": classify_asset(tok),
+                "existingUsd": u_usd,
+                "addedUsd": 0.0,
+                "sources": [{"composite": "Existing Wallet", "usd": round(u_usd, 2)}] if u_usd > 0 else [],
+            }
+        for sym, w in chosen_weights.items():
+            if w <= 1e-6 or sym not in by_sym:
+                continue
+            alloc_usd = budget_usd * w
+            for leg in by_sym[sym]["legs"]:
+                tok = leg["symbol"]
+                part = alloc_usd * (leg["weightPct"] / 100.0)
+                if tok not in comb_map:
+                    comb_map[tok] = {
+                        "symbol": tok,
+                        "assetClass": leg["assetClass"],
+                        "existingUsd": 0.0,
+                        "addedUsd": 0.0,
+                        "sources": [],
+                    }
+                comb_map[tok]["addedUsd"] += part
+                comb_map[tok]["sources"].append({"composite": sym, "usd": round(part, 2)})
+
+        comb_hhi = 0.0
+        comb_overlap_pct = 0.0
+        comb_overlap_count = 0
+        for tok, row in sorted(comb_map.items(), key=lambda x: -(x[1]["existingUsd"] + x[1]["addedUsd"])):
+            tot_u = row["existingUsd"] + row["addedUsd"]
+            pct = (tot_u / comb_total) * 100.0 if comb_total > 0 else 0.0
+            comb_hhi += pct * pct
+            for s in row["sources"]:
+                s["sharePct"] = round((s["usd"] / comb_total) * 100.0, 2) if comb_total > 0 else 0.0
+            basket_srcs = [s for s in row["sources"] if s["composite"] != "Existing Wallet"]
+            is_ov = len(basket_srcs) >= 2 or (row["existingUsd"] > 0 and row["addedUsd"] > 0 and len(row["sources"]) >= 2)
+            if len(basket_srcs) >= 2:
+                comb_overlap_pct += pct
+                comb_overlap_count += 1
+            combined_rows.append({
+                "symbol": tok,
+                "assetClass": row["assetClass"],
+                "existingUsd": round(row["existingUsd"], 2),
+                "addedUsd": round(row["addedUsd"], 2),
+                "totalUsd": round(tot_u, 2),
+                "sharePct": round(pct, 2),
+                "isOverlap": is_ov,
+                "sources": sorted(row["sources"], key=lambda x: -x["sharePct"]),
+            })
+
+        # Build execution legs per recommended flagship
+        allocations: list[dict[str, Any]] = []
+        for sym in syms:
+            w = chosen_weights.get(sym, 0.0)
+            comp = by_sym[sym]
+            alloc_hype = budget_hype * w
+            alloc_usd = budget_usd * w
+            est_shares = (alloc_hype / comp["navHype"]) if (comp["navHype"] > 0 and alloc_hype > 0) else 0.0
+
+            prem = comp["premiumBps"]
+            depth = comp["depthHype"]
+            if alloc_hype <= 0:
+                route_rec = "Skip (0%)"
+                route_reason = "Omitted to prevent doubling exposure to already-covered stocks."
+            elif comp["inKindOnly"] or depth < max(1.0, alloc_hype * 0.8):
+                route_rec = "Zap In (Official CompositeZapV3)"
+                route_reason = f"Pool depth ({depth:.2f} HYPE) is tight for this size; minting directly via CompositeZapV3 avoids pool impact."
+            elif prem is not None and prem <= 20.0:
+                route_rec = "Uniswap v4 Pool (or Zap In)"
+                route_reason = f"Pool trades at {prem:+.0f} bps vs NAV with {depth:.2f} HYPE depth — favorable secondary market price."
+            else:
+                route_rec = "Zap In (Official CompositeZapV3)"
+                prem_txt = f"{prem:+.0f} bps" if prem is not None else "above NAV"
+                route_reason = f"Pool trades {prem_txt} vs basket NAV — minting via CompositeZapV3 avoids paying pool premium."
+
+            allocations.append({
+                "symbol": sym,
+                "name": comp["name"],
+                "address": checksum_address(comp["address"]),
+                "weightPct": round(w * 100.0, 1),
+                "allocationHype": round(alloc_hype, 4),
+                "allocationUsd": round(alloc_usd, 2),
+                "navHype": comp["navHype"],
+                "navUsd": comp["navUsd"],
+                "estimatedShares": round(est_shares, 6),
+                "premiumBps": prem,
+                "depthHype": depth,
+                "hasEquityLegs": comp["hasEquityLegs"],
+                "routeRecommendation": route_rec,
+                "routeReason": route_reason,
+                "montraUrl": comp["montraUrl"],
+                "legs": comp["legs"],
+            })
+
+        return {
+            "mode": mode,
+            "budgetHype": round(budget_hype, 4),
+            "budgetUsd": round(budget_usd, 2),
+            "hypeUsd": round(hype_usd, 4),
+            "slippageBps": slippage_bps,
+            "marketHours": market_hours,
+            "registry": registry,
+            "existingWallet": existing_wallet_summary,
+            "allocations": allocations,
+            "plannedExposure": planned_new_metrics,
+            "combinedExposure": {
+                "totalUsd": round(comb_total, 2),
+                "hhi": round(comb_hhi, 1),
+                "effectiveAssets": round(10000.0 / comb_hhi, 2) if comb_hhi > 0 else 0.0,
+                "overlapCount": comb_overlap_count,
+                "overlapSharePct": round(comb_overlap_pct, 2),
+                "underlying": combined_rows,
+            },
+            "comparisonVsNaive": {
+                "naiveHhi": naive_metrics["hhi"],
+                "plannedHhi": planned_new_metrics["hhi"],
+                "hhiImprovement": round(naive_metrics["hhi"] - planned_new_metrics["hhi"], 1),
+                "naiveOverlapSharePct": naive_metrics["overlapSharePct"],
+                "plannedOverlapSharePct": planned_new_metrics["overlapSharePct"],
+                "naiveMaxSingleSymbol": naive_metrics["maxSingleSymbol"],
+                "naiveMaxSinglePct": naive_metrics["maxSinglePct"],
+                "plannedMaxSingleSymbol": planned_new_metrics["maxSingleSymbol"],
+                "plannedMaxSinglePct": planned_new_metrics["maxSinglePct"],
+            },
+        }
+
+    # --- Official Verified Montra Transaction Calldata Builders ---
+
+    def build_harvest_tx(self, composite_address: str) -> dict[str, Any]:
+        """Build verified Composite.harvest(safeMask) calldata with per-bit revert protection."""
+        registry = self.rpc.get_verified_registry()
+        norm = normalize_address(composite_address)
+        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm):
+            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+
+        detail = self.client.get_composite(norm)
+        claim_mask = int(detail.get("claimMask") or 0)
+        if claim_mask == 0:
+            raise ValueError(f"{detail.get('symbol', 'This composite')} has no claimable launch reward legs (claimMask = 0).")
+
+        bit_check = self.rpc.check_harvest_bits(norm, claim_mask)
+        if bit_check["safeMask"] == 0:
+            raise ValueError("All claimMask bits currently revert on-chain; harvesting is paused to protect gas.")
+
+        calldata = encode_harvest(bit_check["safeMask"])
+        return {
+            "action": "harvest",
+            "chainId": registry["chainId"],
+            "to": checksum_address(norm),
+            "value": "0x0",
+            "data": calldata,
+            "verifiedContract": True,
+            "contractLabel": f"Official Montra Composite ({detail.get('symbol')})",
+            "registryProof": registry["registry"],
+            "safeMask": bit_check["safeMask"],
+            "healthyBits": bit_check["healthyBits"],
+            "revertingBits": bit_check["revertingBits"],
+            "summary": f"Harvest healthy launch rewards inside {detail.get('symbol')} (mask {bit_check['safeMask']}).",
+            "warnings": (
+                ["Skipped reverting reward legs so healthy legs still succeed."]
+                if bit_check["revertingBits"]
+                else []
+            ),
+        }
+
+    def build_redeem_tx(
+        self,
+        composite_address: str,
+        wallet_address: str,
+        shares_pct: float = 100.0,
+        slippage_bps: int = 100,
+    ) -> dict[str, Any]:
+        """Build verified Composite.redeem(shares, to, 0, minOut) calldata using live on-chain previewRedeem."""
+        registry = self.rpc.get_verified_registry()
+        norm_comp = normalize_address(composite_address)
+        norm_wallet = normalize_address(wallet_address)
+        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
+            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+
+        shares_pct = max(1.0, min(100.0, float(shares_pct)))
+        slippage_bps = max(10, min(1000, int(slippage_bps)))
+
+        scan = self.rpc.scan_wallet_composites(norm_wallet, [norm_comp])
+        holding = scan["holdings"].get(norm_comp)
+        if not holding or holding["balanceWei"] <= 0:
+            raise ValueError("Wallet holds 0 shares of this composite on Elysium Mainnet.")
+
+        full_bal = holding["balanceWei"]
+        shares_wei = full_bal if shares_pct >= 99.999 else int((full_bal * int(round(shares_pct * 100))) // 10000)
+        if shares_wei <= 0:
+            raise ValueError("Redeem amount is too small.")
+
+        # Query exact on-chain previewRedeem(shares_wei) & assets()
+        mc = self.rpc.aggregate3([
+            (norm_comp, False, encode_preview_redeem(shares_wei)),
+            (norm_comp, False, SEL_ASSETS),
+        ])
+        expected_amounts = decode_uint256_array(mc[0][1])
+        assets = [a.lower() for a in decode_address_array(mc[1][1])]
+        if not expected_amounts or len(expected_amounts) != len(assets):
+            raise ValueError("On-chain previewRedeem did not return asset outputs.")
+
+        min_out = [int((amt * (10000 - slippage_bps)) // 10000) for amt in expected_amounts]
+        calldata = encode_redeem(shares_wei, norm_wallet, 0, min_out)
+
+        detail = self.client.get_composite(norm_comp)
+        rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
+        human_outputs = []
+        for asset_addr, exp_amt, min_amt in zip(assets, expected_amounts, min_out):
+            rec = rec_map.get(asset_addr, {})
+            dec = int(rec.get("decimals") or 18)
+            sym = rec.get("symbol") or asset_addr[:8]
+            human_outputs.append({
+                "symbol": sym,
+                "address": checksum_address(asset_addr),
+                "expectedUnits": round(exp_amt / (10**dec), 6),
+                "minUnits": round(min_amt / (10**dec), 6),
+                "usd": round((exp_amt / (10**dec)) * _safe_float(rec.get("usd")), 2),
+            })
+
+        return {
+            "action": "redeem",
+            "chainId": registry["chainId"],
+            "to": checksum_address(norm_comp),
+            "value": "0x0",
+            "data": calldata,
+            "verifiedContract": True,
+            "contractLabel": f"Official Montra Composite ({detail.get('symbol')})",
+            "registryProof": registry["registry"],
+            "shares": round(shares_wei / 1e18, 6),
+            "sharesWei": str(shares_wei),
+            "slippageBps": slippage_bps,
+            "expectedOutputs": human_outputs,
+            "summary": f"Redeem {shares_wei / 1e18:.4f} {detail.get('symbol')} in-kind into {len(human_outputs)} underlying tokens (pays WHYPE, never native HYPE).",
+            "warnings": [
+                "Redeeming sends WHYPE (wrapped HYPE) and underlying ERC-20 tokens directly to your wallet."
+            ],
+        }
+
+    def build_zap_in_tx(
+        self,
+        composite_address: str,
+        recipient_address: str,
+        hype_amount: float,
+        slippage_bps: int = 200,
+    ) -> dict[str, Any]:
+        """Build verified CompositeZapV3.zapIn(Buy) calldata from live recipe PoolKeys & Registry."""
+        registry = self.rpc.get_verified_registry()
+        norm_comp = normalize_address(composite_address)
+        norm_to = normalize_address(recipient_address)
+        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
+            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+
+        hype_amount = max(0.01, min(50000.0, float(hype_amount)))
+        slippage_bps = max(50, min(1000, int(slippage_bps)))
+
+        detail = self.client.get_composite(norm_comp)
+        if detail.get("inKindOnly"):
+            raise ValueError(f"{detail.get('symbol')} is in-kind only and cannot be zapped with HYPE.")
+
+        nav_hype = _safe_float((detail.get("value") or {}).get("hype"))
+        if nav_hype <= 0:
+            raise ValueError("Composite NAV in HYPE is unavailable.")
+
+        # Read exact on-chain assets() order so routes[i] and maxSpend[i] align 100% with contract
+        mc = self.rpc.aggregate3([(norm_comp, False, SEL_ASSETS)])
+        onchain_assets = [a.lower() for a in decode_address_array(mc[0][1])]
+        rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
+        leg_weight_map = {l["address"].lower(): _safe_float(l.get("weightBps")) / 10000.0 for l in (detail.get("legs") or [])}
+
+        # Target shares so total expected spend == hype_amount; msg.value includes slippage buffer (unspent HYPE refunds automatically)
+        target_shares = hype_amount / nav_hype
+        shares_wei = max(10**12, int(target_shares * 1e18))
+
+        routes: list[list[dict[str, Any]]] = []
+        max_spend: list[int] = []
+        route_summary: list[dict[str, Any]] = []
+
+        for asset_addr in onchain_assets:
+            rec = rec_map.get(asset_addr)
+            if not rec:
+                raise ValueError(f"Missing route metadata for leg {asset_addr}.")
+            w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
+            leg_est_hype = hype_amount * w_frac
+            # Per-leg maxSpend adds slippage buffer + small fixed cushion for multi-hop rounding
+            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + slippage_bps / 10000.0) * 1e18)) + (10**15)
+            max_spend.append(leg_max_wei)
+
+            if asset_addr == WHYPE_ADDRESS.lower():
+                routes.append([])
+                hop_desc = "Direct HYPE → WHYPE wrap"
+            else:
+                hops = (rec.get("route") or {}).get("hops") or []
+                if not hops:
+                    raise ValueError(f"No live PoolKey route available for {rec.get('symbol', asset_addr)}.")
+                routes.append([
+                    {
+                        "currency0": h["currency0"],
+                        "currency1": h["currency1"],
+                        "fee": int(h["fee"]),
+                        "tickSpacing": int(h["tickSpacing"]),
+                        "hooks": h["hooks"],
+                    }
+                    for h in hops
+                ])
+                hop_desc = f"{len(hops)}-hop Uniswap v4 route"
+
+            route_summary.append({
+                "symbol": rec.get("symbol") or asset_addr[:8],
+                "weightPct": round(w_frac * 100.0, 2),
+                "estHype": round(leg_est_hype, 4),
+                "maxHype": round(leg_max_wei / 1e18, 4),
+                "route": hop_desc,
+            })
+
+        total_value_wei = sum(max_spend)
+        deadline = int(time.time()) + 600  # 10 minutes
+        calldata = encode_zap_in(
+            composite=norm_comp,
+            shares_wei=shares_wei,
+            routes=routes,
+            max_spend=max_spend,
+            to=norm_to,
+            deadline=deadline,
+        )
+
+        market_hours = get_us_market_status()
+        has_eq = any(is_equity_symbol(r["symbol"]) for r in route_summary)
+        warnings = [
+            f"Unspent HYPE above actual leg execution cost is automatically refunded by CompositeZapV3 to {checksum_address(norm_to)[:10]}…."
+        ]
+        if has_eq and not market_hours["isRegularOpen"]:
+            warnings.append(f"{market_hours['label']}: consider using >= 2.0% slippage buffer or waiting for regular US market hours.")
+
+        return {
+            "action": "zapIn",
+            "chainId": registry["chainId"],
+            "to": registry["compositeZap"],
+            "value": hex(total_value_wei),
+            "valueHype": round(total_value_wei / 1e18, 4),
+            "estCostHype": round(hype_amount, 4),
+            "data": calldata,
+            "verifiedContract": True,
+            "contractLabel": "Official Montra CompositeZapV3",
+            "registryProof": registry["registry"],
+            "composite": checksum_address(norm_comp),
+            "symbol": detail.get("symbol"),
+            "shares": round(shares_wei / 1e18, 6),
+            "sharesWei": str(shares_wei),
+            "slippageBps": slippage_bps,
+            "deadline": deadline,
+            "legs": route_summary,
+            "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (est. {hype_amount:.3f} HYPE, max cap {total_value_wei / 1e18:.3f} HYPE).",
+            "warnings": warnings,
+        }
+
+    # --- Market Flow & Activity Tape ---
+
+    def get_guard_feed(self, limit: int = 60) -> dict[str, Any]:
+        """Human-readable Elysium mainnet activity tape & capital flow insights."""
+        composites = self.client.list_all_composites(show="all")
+        registry = self.rpc.get_verified_registry()
+        collisions = _symbol_collision_map(composites)
+        hype_usd = _compute_hype_usd(composites)
+        market_hours = get_us_market_status()
+        summaries = [_summarize_composite(c, collisions) for c in composites]
+        by_addr = {s["address"]: s for s in summaries}
+
+        act = self.client.get_activity(limit=max(20, min(100, int(limit))))
+        raw_events = act.get("items") or act.get("activity") or act.get("events") or (act if isinstance(act, list) else [])
+
+        # Detect same-tx atomic arbitrage (mint + pool_sell or pool_buy + redeem in identical txHash)
+        tx_kinds: dict[str, set[str]] = defaultdict(set)
+        for ev in raw_events:
+            txh = (ev.get("txHash") or "").lower()
+            if txh:
+                tx_kinds[txh].add(ev.get("kind") or "")
+
+        atomic_txs = {
+            txh
+            for txh, ks in tx_kinds.items()
+            if ("mint" in ks and "pool_sell" in ks) or ("pool_buy" in ks and "redeem" in ks)
+        }
+
+        kind_labels = {
+            "add": ("LP Added", "lp"),
+            "remove": ("LP Removed", "lp"),
+            "mint": ("Minted", "mint"),
+            "redeem": ("Redeemed", "redeem"),
+            "pool_buy": ("Pool Buy", "swap"),
+            "pool_sell": ("Pool Sell", "swap"),
+            "harvest": ("Rewards Harvested", "reward"),
+        }
+
+        feed: list[dict[str, Any]] = []
+        counts = Counter()
+        seen_atomic_tx: set[str] = set()
+
+        for ev in raw_events:
+            kind = ev.get("kind") or "unknown"
+            txh = (ev.get("txHash") or "").lower()
+            comp_addr = (ev.get("composite") or "").lower()
+            comp = by_addr.get(comp_addr)
+            sym = ev.get("symbol") or (comp["symbol"] if comp else "?")
+            shares = _wei_to_float(ev.get("shares"), 18)
+            hype_amt = _wei_to_float(ev.get("hype"), 18) if ev.get("hype") else 0.0
+            if hype_amt <= 0 and comp and shares > 0:
+                hype_amt = shares * comp["navHype"]
+            usd_amt = hype_amt * hype_usd
+
+            is_atomic = txh in atomic_txs
+            if is_atomic:
+                if txh in seen_atomic_tx:
+                    continue
+                seen_atomic_tx.add(txh)
+                label = "Atomic Arb (Mint + Sell)" if "mint" in tx_kinds[txh] else "Atomic Arb (Buy + Redeem)"
+                category = "arb"
+            else:
+                label, category = kind_labels.get(kind, (kind.replace("_", " ").title(), "other"))
+
+            counts[category] += 1
+            acct = (ev.get("account") or ev.get("to") or "").lower()
+            feed.append({
+                "id": ev.get("id") or f"{txh}-{kind}",
+                "kind": kind,
+                "category": category,
+                "label": label,
+                "isAtomicArb": is_atomic,
+                "symbol": sym,
+                "composite": checksum_address(comp_addr) if comp_addr else "",
+                "shares": round(shares, 4),
+                "hype": round(hype_amt, 4),
+                "usd": round(usd_amt, 2),
+                "account": f"{acct[:6]}…{acct[-4:]}" if len(acct) >= 10 else acct,
+                "accountFull": checksum_address(acct) if len(acct) == 42 else acct,
+                "block": ev.get("block"),
+                "timestamp": ev.get("t"),
+                "txHash": txh,
+                "explorerTxUrl": f"{ELYSIUM_EXPLORER_URL}/tx/{txh}" if txh else None,
+            })
+
+        # Market Flow & Liquidity Insights (pure portfolio & capital flow signals)
+        notices: list[dict[str, Any]] = []
+        notices.append({
+            "severity": "positive" if market_hours["isRegularOpen"] else "info",
+            "category": "market_hours",
+            "title": market_hours["label"],
+            "detail": market_hours["detail"],
+        })
+
+        # Largest recent Uniswap v4 LP liquidity move
+        lp_events = [f for f in feed if f["category"] == "lp" and f["hype"] > 0]
+        if lp_events:
+            top_lp = max(lp_events, key=lambda x: x["hype"])
+            verb = "removed from" if top_lp["kind"] == "remove" else "added to"
+            notices.append({
+                "severity": "medium" if top_lp["kind"] == "remove" else "positive",
+                "category": "lp_shift",
+                "title": f"Top pool liquidity move: {top_lp['hype']:.2f} HYPE {verb} {top_lp['symbol']}",
+                "detail": f"Uniswap v4 depth shifted recently (${top_lp['usd']:.2f}). Compare Pool vs official CompositeZapV3 in Mix & Zap before sizing large entries.",
+                "symbol": top_lp["symbol"],
+                "composite": top_lp["composite"],
+            })
+
+        # Same-tx atomic arbitrage pulse proving live NAV peg maintenance
+        arb_events = [f for f in feed if f["isAtomicArb"]]
+        if arb_events:
+            arb_hype = sum(f["hype"] for f in arb_events)
+            arb_syms = list(dict.fromkeys(f["symbol"] for f in arb_events))
+            notices.append({
+                "severity": "info",
+                "category": "atomic_arb",
+                "title": f"{len(arb_events)} same-tx atomic arbs ({arb_hype:.2f} HYPE volume)",
+                "detail": "Active baskets: " + ", ".join(arb_syms[:4]) + ". Arbitrageurs mint and rebalance pools in one tx, keeping flagship prices tightly anchored to NAV.",
+            })
+
+        # Most active composite by recent mainnet HYPE flow
+        vol_by_sym: dict[str, float] = defaultdict(float)
+        cnt_by_sym: dict[str, int] = defaultdict(int)
+        for f in feed:
+            vol_by_sym[f["symbol"]] += f["hype"]
+            cnt_by_sym[f["symbol"]] += 1
+        if vol_by_sym:
+            ranked_vol = sorted(vol_by_sym.items(), key=lambda x: -x[1])
+            top_sym, top_vol = ranked_vol[0]
+            runners = ", ".join(f"{s} ({v:.1f} HYPE)" for s, v in ranked_vol[1:4])
+            notices.append({
+                "severity": "positive",
+                "category": "top_flow",
+                "title": f"Highest recent flow: {top_sym} ({top_vol:.2f} HYPE across {cnt_by_sym[top_sym]} events)",
+                "detail": (f"Next most active: {runners}. " if runners else "") + "Click any wallet address in the tape below to inspect its full look-through holdings in Wallet X-Ray.",
+            })
+
+        accruing = sorted([s for s in summaries if s["rewardsInsideUsd"] > 0], key=lambda x: -x["rewardsInsideUsd"])
+        stranded = [s for s in summaries if s["strandedCount"] > 0]
+
+        return {
+            "registry": registry,
+            "marketHours": market_hours,
+            "hypeUsd": round(hype_usd, 4),
+            "counts": {
+                "total": len(feed),
+                "lp": counts["lp"],
+                "arb": counts["arb"],
+                "swap": counts["swap"],
+                "mint": counts["mint"],
+                "redeem": counts["redeem"],
+            },
+            "notices": notices,
+            "accruingComposites": accruing[:10],
+            "strandedComposites": stranded[:10],
+            "events": feed,
+        }
+
+    def get_flow_feed(self, limit: int = 60) -> dict[str, Any]:
+        """Alias for Market Flow live liquidity & activity feed."""
+        return self.get_guard_feed(limit=limit)

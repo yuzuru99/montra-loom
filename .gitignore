@@ -1,0 +1,19 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Bundled Cloud Run no-build wheels (installed via pip install -r requirements.txt)
+vendor/
+
+# Local secrets & editor files
+.env
+.env.*
+.DS_Store
+.vscode/
+.idea/
+.firebaserc
+SUBMISSION.md
