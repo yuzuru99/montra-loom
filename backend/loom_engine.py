@@ -1311,49 +1311,30 @@ class LoomEngine:
         target_shares = hype_amount / nav_hype
         shares_wei = max(10**10, int(target_shares * 1e18))
 
-        # Direct 1:1 HYPE->WHYPE wraps have 0% AMM slippage; focus the user's slippage budget onto actual Uniswap v4 swap legs
-        # so total msg.value matches user's exact slippage_bps with ZERO hidden inflation!
-        wrap_buffer = 0.0005  # 0.05% tiny rounding margin for direct WHYPE wrap
-        wrap_weight_sum = sum(
-            leg_weight_map.get(a, 1.0 / max(1, len(onchain_assets)))
-            for a in onchain_assets
-            if a == WHYPE_ADDRESS.lower()
-        )
-        swap_weight_sum = sum(
-            leg_weight_map.get(a, 1.0 / max(1, len(onchain_assets)))
-            for a in onchain_assets
-            if a != WHYPE_ADDRESS.lower()
-        )
-        total_slip_frac = slippage_bps / 10000.0
-        if swap_weight_sum > 1e-6:
-            swap_leg_slip = max(
-                total_slip_frac,
-                (total_slip_frac - wrap_weight_sum * wrap_buffer) / swap_weight_sum,
-            )
-        else:
-            swap_leg_slip = total_slip_frac
-
+        # Build routes & NAV estimates first, then quote live on-chain leg costs before applying user slippage_bps
         routes: list[list[dict[str, Any]]] = []
-        max_spend: list[int] = []
-        route_summary: list[dict[str, Any]] = []
+        nav_est_hype: list[float] = []
+        leg_weights_pct: list[float] = []
+        hop_descs: list[str] = []
         leg_symbols: list[str] = []
+        quote_max_spend: list[int] = []
 
         for asset_addr in onchain_assets:
             rec = rec_map.get(asset_addr)
             if not rec:
                 raise ValueError(f"Missing route metadata for leg {asset_addr}.")
             w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
-            leg_est_hype = hype_amount * w_frac
-            leg_slip = wrap_buffer if asset_addr == WHYPE_ADDRESS.lower() else swap_leg_slip
-            # Exact slippage cap + 1e11 wei (0.0000001 HYPE) integer-rounding dust — NO hidden +2% inflation!
-            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + leg_slip) * 1e18)) + 10**11
-            max_spend.append(leg_max_wei)
+            leg_est = hype_amount * w_frac
+            nav_est_hype.append(leg_est)
+            leg_weights_pct.append(round(w_frac * 100.0, 2))
             leg_sym = rec.get("symbol") or asset_addr[:8]
             leg_symbols.append(leg_sym)
+            # Generous quote-only cap (2x NAV leg estimate, min 0.001 HYPE) to read actual live pool cost per leg
+            quote_max_spend.append(max(int(math.ceil(leg_est * 2.0 * 1e18)), 10**15))
 
             if asset_addr == WHYPE_ADDRESS.lower():
                 routes.append([])
-                hop_desc = "Direct HYPE → WHYPE wrap"
+                hop_descs.append("Direct HYPE → WHYPE wrap")
             else:
                 hops = (rec.get("route") or {}).get("hops") or []
                 if not hops:
@@ -1368,21 +1349,62 @@ class LoomEngine:
                     }
                     for h in hops
                 ])
-                hop_desc = f"{len(hops)}-hop Uniswap v4 route"
+                hop_descs.append(f"{len(hops)}-hop Uniswap v4 route")
 
+        now_ts = int(time.time())
+        deadline = now_ts + 600  # 10 minutes
+        slip_mult = 1.0 + (slippage_bps / 10000.0)
+
+        # Pass 1: Live on-chain pool quote via eth_call so per-leg maxSpend tracks live pool prices, not stale NAV weights
+        quoted_legs_wei: list[int] | None = None
+        try:
+            quote_calldata = encode_zap_in(
+                composite=norm_comp,
+                shares_wei=shares_wei,
+                routes=routes,
+                max_spend=quote_max_spend,
+                to=SIMULATION_DUMMY_RECIPIENT,
+                deadline=deadline,
+            )
+            q_hex = self.rpc.call(
+                "eth_call",
+                [
+                    {
+                        "to": registry["compositeZap"],
+                        "data": quote_calldata,
+                        "value": hex(sum(quote_max_spend)),
+                    },
+                    "latest",
+                ],
+            )
+            if q_hex and q_hex.startswith("0x") and len(q_hex) > 10:
+                parsed = decode_uint256_array(bytes.fromhex(q_hex[2:]))
+                if len(parsed) == len(onchain_assets) and sum(parsed) > 0:
+                    quoted_legs_wei = parsed
+        except Exception:
+            quoted_legs_wei = None
+
+        max_spend: list[int] = []
+        route_summary: list[dict[str, Any]] = []
+        for idx, asset_addr in enumerate(onchain_assets):
+            leg_est = nav_est_hype[idx]
+            if quoted_legs_wei is not None:
+                base_wei = quoted_legs_wei[idx]
+                leg_max_wei = int(math.ceil(base_wei * slip_mult)) + 10**11
+            else:
+                # Fallback when live quote itself reverts (e.g., PartialFill): Pass 2 returns exact decoded revert
+                leg_max_wei = int(math.ceil(leg_est * slip_mult * 1e18)) + 10**11
+            max_spend.append(leg_max_wei)
             route_summary.append({
-                "symbol": leg_sym,
-                "weightPct": round(w_frac * 100.0, 2),
-                "estHype": round(leg_est_hype, 6),
-                "simulatedHype": None,
+                "symbol": leg_symbols[idx],
+                "weightPct": leg_weights_pct[idx],
+                "estHype": round(leg_est, 6),
+                "simulatedHype": round(quoted_legs_wei[idx] / 1e18, 6) if quoted_legs_wei is not None else None,
                 "maxHype": round(leg_max_wei / 1e18, 6),
-                "route": hop_desc,
+                "route": hop_descs[idx],
             })
 
         total_value_wei = sum(max_spend)
-        effective_cap_pct = round(((total_value_wei / (hype_amount * 1e18)) - 1.0) * 100.0, 2)
-        now_ts = int(time.time())
-        deadline = now_ts + 600  # 10 minutes
         calldata = encode_zap_in(
             composite=norm_comp,
             shares_wei=shares_wei,
@@ -1392,7 +1414,7 @@ class LoomEngine:
             deadline=deadline,
         )
 
-        # Live on-chain eth_call + eth_estimateGas simulation (per Montra /docs/integrate)
+        # Pass 2: Live on-chain eth_call + eth_estimateGas (+ sender balance check) on the EXACT final calldata
         sim = self.rpc.simulate_tx(
             to=registry["compositeZap"],
             data=calldata,
@@ -1409,8 +1431,12 @@ class LoomEngine:
             for row, s_wei in zip(route_summary, spent_legs):
                 row["simulatedHype"] = round(s_wei / 1e18, 6)
 
+        ref_base_wei = sum(spent_legs) if (spent_legs and sum(spent_legs) > 0) else (sum(quoted_legs_wei) if quoted_legs_wei else int(hype_amount * 1e18))
+        effective_cap_pct = round(((total_value_wei / ref_base_wei) - 1.0) * 100.0, 2) if ref_base_wei > 0 else round(slippage_bps / 100.0, 2)
+
         simulated_cost_hype = sim.get("spentTotalHype")
         display_cost_hype = round(simulated_cost_hype, 6) if simulated_cost_hype is not None else round(hype_amount, 6)
+        cost_delta_pct = round(((display_cost_hype - hype_amount) / hype_amount) * 100.0, 2) if hype_amount > 0 else 0.0
         est_gas_hype = sim.get("estGasCostHype")
         est_gas_usd = round(est_gas_hype * hype_usd, 4) if (est_gas_hype is not None and hype_usd > 0) else None
         gas_to_value_pct = (
@@ -1426,6 +1452,11 @@ class LoomEngine:
         if not is_preview:
             warnings.append(
                 f"Unspent HYPE above actual leg execution cost is automatically refunded by CompositeZapV3 to {checksum_address(norm_to)[:10]}…."
+            )
+        if simulated_cost_hype is not None and cost_delta_pct >= 3.0:
+            warnings.append(
+                f"Pool price above NAV: live Uniswap v4 execution ({display_cost_hype:.4f} HYPE) is +{cost_delta_pct:.2f}% above basket NAV "
+                f"({hype_amount:.4f} HYPE) due to price impact or pool spread. Consider a smaller tranche or waiting for tighter pools."
             )
         if est_gas_hype is not None and display_cost_hype > 0:
             gas_usd_str = f" (≈ ${est_gas_usd:.3f})" if est_gas_usd is not None else ""
@@ -1453,7 +1484,7 @@ class LoomEngine:
             "valueHype": round(total_value_wei / 1e18, 6),
             "estCostHype": round(hype_amount, 6),
             "simulatedCostHype": display_cost_hype,
-            "costDeltaPct": round(((display_cost_hype - hype_amount) / hype_amount) * 100.0, 2) if hype_amount > 0 else 0.0,
+            "costDeltaPct": cost_delta_pct,
             # NEVER return signable calldata in preview mode!
             "data": None if is_preview else calldata,
             "calldataBytes": (len(calldata) - 2) // 2,
@@ -1474,6 +1505,7 @@ class LoomEngine:
             "sharesWei": str(shares_wei),
             "slippageBps": slippage_bps,
             "effectiveCapPct": effective_cap_pct,
+            "quotedFromPool": quoted_legs_wei is not None,
             "deadline": deadline,
             "legs": route_summary,
             "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (sim. {display_cost_hype:.4f} HYPE, max cap {total_value_wei / 1e18:.4f} HYPE).",

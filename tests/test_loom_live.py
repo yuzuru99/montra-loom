@@ -113,22 +113,70 @@ def run_all() -> None:
         f"gas={tx_prev['estimatedGas']} -> Montra limit {tx_prev['gasLimitDec']}"
     )
 
-    # 7. Verify Live Pre-Sign Simulation catches COMPUTE 25 HYPE Slipped & COMPUTE 200 HYPE PartialFill
-    tx_rev = eng.build_zap_in_tx(compute_addr, None, hype_amount=25.0, slippage_bps=150)
-    assert tx_rev["simulation"]["routeOk"] is False, "COMPUTE 25 HYPE @ 1.5% should catch Slipped revert"
-    assert tx_rev["signable"] is False
-    assert (tx_rev["simulation"].get("decodedError") or {}).get("code") == "Slipped", f"Expected Slipped, got {tx_rev['simulation']}"
-    tx_ok25 = eng.build_zap_in_tx(compute_addr, None, hype_amount=25.0, slippage_bps=500)
-    assert tx_ok25["simulation"]["routeOk"] is True, f"COMPUTE 25 HYPE @ 5% should simulate cleanly: {tx_ok25['simulation']}"
-    assert tx_ok25["builtAt"] > 0 and tx_ok25["deadline"] - tx_ok25["builtAt"] == 600
+    # 7. Verify Live-Quote Slippage Caps (COMPUTE 5/25 @ 1.5%, ELON 1 @ 1%), deterministic on-chain Slipped, PartialFill, and >=3% NAV warning
+    elon_addr = next(f["address"] for f in ov["flagships"] if f["symbol"] == "ELON")
+    tx_c5 = eng.build_zap_in_tx(compute_addr, None, hype_amount=5.0, slippage_bps=150)
+    assert tx_c5["simulation"]["routeOk"] is True and tx_c5["quotedFromPool"] is True, f"COMPUTE 5 HYPE @ 1.5% failed: {tx_c5['simulation']}"
+    assert 1.45 <= tx_c5["effectiveCapPct"] <= 1.55, f"COMPUTE 5 cap mismatch: +{tx_c5['effectiveCapPct']}%"
+
+    tx_c25 = eng.build_zap_in_tx(compute_addr, None, hype_amount=25.0, slippage_bps=150)
+    assert tx_c25["simulation"]["routeOk"] is True and tx_c25["quotedFromPool"] is True, f"COMPUTE 25 HYPE @ 1.5% failed: {tx_c25['simulation']}"
+    assert tx_c25["builtAt"] > 0 and tx_c25["deadline"] - tx_c25["builtAt"] == 600
+
+    tx_e1 = eng.build_zap_in_tx(elon_addr, None, hype_amount=1.0, slippage_bps=100)
+    assert tx_e1["simulation"]["routeOk"] is True and tx_e1["quotedFromPool"] is True, f"ELON 1 HYPE @ 1% failed: {tx_e1['simulation']}"
+
+    # Deterministic on-chain Slipped revert check (never flakes with market price drift)
+    from backend.rpc_engine import (
+        SEL_ASSETS,
+        SIMULATION_DUMMY_RECIPIENT,
+        WHYPE_ADDRESS,
+        decode_address_array,
+        decode_revert_error,
+        encode_zap_in,
+    )
+    import time as _time
+    b_detail = eng.client.get_composite(BEDROCK)
+    b_assets = [a.lower() for a in decode_address_array(eng.rpc.aggregate3([(BEDROCK, False, SEL_ASSETS)])[0][1])]
+    b_rec_map = {r["address"].lower(): r for r in (b_detail.get("recipe") or [])}
+    b_routes = [
+        [] if a == WHYPE_ADDRESS.lower() else [
+            {"currency0": h["currency0"], "currency1": h["currency1"], "fee": int(h["fee"]), "tickSpacing": int(h["tickSpacing"]), "hooks": h["hooks"]}
+            for h in (b_rec_map[a].get("route") or {}).get("hops", [])
+        ]
+        for a in b_assets
+    ]
+    b_syms = [b_rec_map[a].get("symbol") or a[:8] for a in b_assets]
+    tight_caps = [1 for _ in b_assets]
+    tight_cd = encode_zap_in(BEDROCK, int(1e18), b_routes, tight_caps, SIMULATION_DUMMY_RECIPIENT, int(_time.time()) + 600)
+    sim_short = eng.rpc.simulate_tx(reg["compositeZap"], tight_cd, value_wei=sum(tight_caps), leg_symbols=b_syms)
+    assert sim_short["routeOk"] is False and (sim_short.get("decodedError") or {}).get("code") == "Short", f"Expected live Short, got {sim_short}"
+    sim_slipped = eng.rpc.simulate_tx(reg["compositeZap"], tight_cd, value_wei=int(2e18), leg_symbols=b_syms)
+    assert sim_slipped["routeOk"] is False and (sim_slipped.get("decodedError") or {}).get("code") == "Slipped", f"Expected deterministic Slipped, got {sim_slipped}"
+
+    # Verify >= 3% pool-above-NAV warning fires when live pool execution exceeds NAV by >= 3%
+    orig_get_comp = eng.client.get_composite
+    try:
+        def _inflated_nav_comp(addr, bypass_cache=False):
+            d = orig_get_comp(addr, bypass_cache=bypass_cache)
+            if addr.lower() == BEDROCK.lower():
+                d = dict(d)
+                d["value"] = {**(d.get("value") or {}), "hype": float((d.get("value") or {})["hype"]) * 0.94}
+            return d
+        eng.client.get_composite = _inflated_nav_comp
+        tx_nav_warn = eng.build_zap_in_tx(BEDROCK, None, hype_amount=1.0, slippage_bps=150)
+        assert tx_nav_warn["simulation"]["routeOk"] is True
+        assert tx_nav_warn["costDeltaPct"] >= 3.0, f"Expected >=3% delta, got {tx_nav_warn['costDeltaPct']}"
+        assert any("above NAV" in w_msg for w_msg in tx_nav_warn["warnings"]), f"Missing >=3% NAV warning: {tx_nav_warn['warnings']}"
+    finally:
+        eng.client.get_composite = orig_get_comp
 
     tx_pf = eng.build_zap_in_tx(compute_addr, None, hype_amount=200.0, slippage_bps=500)
     assert tx_pf["simulation"]["routeOk"] is False, "COMPUTE 200 HYPE should catch PartialFill"
     pf_err = tx_pf["simulation"].get("decodedError") or {}
     assert pf_err.get("code") == "PartialFill" and pf_err.get("insufficientLiquidity") is True, f"Expected PartialFill, got {pf_err}"
 
-    # Verify honest slippage cap (NO hidden +2% cushion!) + live gas cost + micro-zap gas warning + Expired/Short decoders
-    from backend.rpc_engine import decode_revert_error
+    # Verify honest slippage cap + live gas cost + micro-zap gas warning + Expired/Short decoders
     tx_small = eng.build_zap_in_tx(BEDROCK, None, hype_amount=0.01, slippage_bps=150)
     assert tx_small["simulation"]["routeOk"] is True, f"0.01 HYPE zap failed: {tx_small['simulation']}"
     assert 1.45 <= tx_small["effectiveCapPct"] <= 1.55, f"Slippage cap inflated! Got +{tx_small['effectiveCapPct']}%"
@@ -144,8 +192,9 @@ def run_all() -> None:
     short_dec = decode_revert_error({"message": "execution reverted", "data": "0x994fecf5" + hex(10**18)[2:].zfill(64) + hex(2 * 10**18)[2:].zfill(64)})
     assert short_dec["code"] == "Short" and "1.000000" in short_dec["message"], short_dec
     print(
-        f"[PASS] Honest cap, gas & decoders: 0.01 HYPE cap=+{tx_small['effectiveCapPct']:.2f}% (gas ~{tx_small['estGasCostHype']:.5f} HYPE / ${tx_small['estGasCostUsd']:.3f}); "
-        f"COMPUTE 25 -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); 200 -> PartialFill ({pf_err.get('legSymbol')}); Expired/Short OK"
+        f"[PASS] Live-quote caps, NAV warning & decoders: COMPUTE 5/25 @1.5% & ELON 1 @1% OK; "
+        f"0.01 HYPE cap=+{tx_small['effectiveCapPct']:.2f}% (gas ~{tx_small['estGasCostHype']:.5f} HYPE / ${tx_small['estGasCostUsd']:.3f}); "
+        f"Slipped/PartialFill/Expired/Short & >=3% NAV warning OK"
     )
 
     # 8. Verify Failed Registry (0x0 Zap) is NEVER cached and ALWAYS rejected before signing/simulating
@@ -215,7 +264,7 @@ def run_all() -> None:
     print(
         f"[PASS] Market Flow Feed: {fl['counts']['total']} events, {len(fl['lookalikeComposites'])} house lookalikes flagged"
     )
-    print("\nALL MONTRA LOOM v11 LIVE VERIFICATION TESTS PASSED.")
+    print("\nALL MONTRA LOOM v11.2 LIVE VERIFICATION TESTS PASSED.")
 
 
 if __name__ == "__main__":
