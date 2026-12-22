@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <!-- Ambient Optical Aurora & Woven Horizon -->
@@ -80,7 +80,7 @@
           </div>
           <h1 class="display-title" id="mixHeading">Weave composites <span class="hero-prism">without doubling up.</span></h1>
           <p class="hero-lede">
-            Split HYPE across verified Montra Flagships without silently stacking <span class="overlap-text">wNVDAx</span> or <span class="overlap-text">EQSPCX</span>, then Zap In straight through official <code class="inline-code">CompositeZapV3</code>.
+            Split HYPE across verified Montra Flagships without silently stacking <span class="overlap-text">wNVDAx</span> or <span class="overlap-text">EQSPCX</span>, then simulate &amp; Zap In through official <code class="inline-code">CompositeZapV3</code>.
           </p>
         </div>
         <div class="verified-seal" id="registrySealMix">
@@ -113,16 +113,48 @@
         </div>
       </div>
 
-      <!-- Optional Wallet-Aware Rebalance Ribbon -->
+      <!-- Wallet-Aware Rebalance Ribbon + Before/After Impact Panel -->
       <div class="context-ribbon is-hidden" id="walletRebalanceRibbon">
         <div class="ribbon-left">
-          <span class="ribbon-badge" id="rebalanceBadge">Wallet Active</span>
+          <span class="ribbon-badge" id="rebalanceBadge">Your Wallet</span>
           <span id="rebalanceRibbonText">Optimize this HYPE split on top of existing holdings.</span>
         </div>
-        <label class="toggle-switch">
-          <input type="checkbox" id="includeExistingToggle" checked />
-          <span class="toggle-label">Factor in existing holdings</span>
-        </label>
+        <div class="banner-actions">
+          <label class="toggle-switch">
+            <input type="checkbox" id="includeExistingToggle" checked />
+            <span class="toggle-label">Factor in holdings</span>
+          </label>
+          <button type="button" class="btn-ghost-sm is-hidden" id="clearRebalanceBtn">Clear</button>
+        </div>
+      </div>
+
+      <div class="before-after-card is-hidden" id="beforeAfterCard" aria-live="polite">
+        <div class="ba-head">
+          <span class="mini-label">Portfolio Impact · Before → After This Split</span>
+          <span class="mono-sm loom-text" id="baWalletLabel">—</span>
+        </div>
+        <div class="ba-grid">
+          <div class="ba-metric">
+            <span class="ba-k">Total Portfolio</span>
+            <div class="ba-v" id="baTotalVal">—</div>
+            <span class="ba-delta" id="baTotalDelta">—</span>
+          </div>
+          <div class="ba-metric">
+            <span class="ba-k">Hidden Overlap</span>
+            <div class="ba-v" id="baOverlapVal">—</div>
+            <span class="ba-delta" id="baOverlapDelta">—</span>
+          </div>
+          <div class="ba-metric">
+            <span class="ba-k">Concentration (HHI)</span>
+            <div class="ba-v" id="baHhiVal">—</div>
+            <span class="ba-delta" id="baHhiDelta">—</span>
+          </div>
+          <div class="ba-metric">
+            <span class="ba-k">Top Single Asset</span>
+            <div class="ba-v" id="baTopVal">—</div>
+            <span class="ba-delta" id="baTopDelta">—</span>
+          </div>
+        </div>
       </div>
 
       <!-- UNIFIED TWO-COLUMN WORKBENCH -->
@@ -132,7 +164,7 @@
           <div class="panel-header-row">
             <div>
               <h2 class="panel-title">Allocate &amp; Zap In</h2>
-              <p class="panel-sub">Tune your split and mint directly via official Montra contracts.</p>
+              <p class="panel-sub">Tune your split, simulate on Elysium, and mint via official contracts.</p>
             </div>
             <div class="slip-group">
               <span class="mini-label">Slippage</span>
@@ -141,6 +173,7 @@
                 <button type="button" class="tray-btn slip-btn" data-slip="100">1%</button>
                 <button type="button" class="tray-btn slip-btn is-active" data-slip="150">1.5%</button>
                 <button type="button" class="tray-btn slip-btn" data-slip="250">2.5%</button>
+                <button type="button" class="tray-btn slip-btn" data-slip="500">5%</button>
               </div>
             </div>
           </div>
@@ -153,7 +186,7 @@
             </div>
             <div class="budget-box-main">
               <div class="budget-input-wrap">
-                <input type="number" id="budgetInput" min="0.1" max="100000" step="0.5" value="10" aria-label="Budget in HYPE" />
+                <input type="number" id="budgetInput" min="0.05" max="50000" step="0.5" value="10" aria-label="Budget in HYPE" />
                 <span class="token-pill">
                   <span class="token-dot dot-hype"></span>
                   HYPE
@@ -169,20 +202,24 @@
             </div>
           </div>
 
-          <!-- Flash-Step Sliding Segmented Bar (Zero clipping on any screen width!) -->
+          <!-- 6 Distinct Mathematically Honest Objective Modes -->
           <div class="recessed-tray mode-tray" id="modeTray" role="tablist" aria-label="Weave objective">
             <span class="tray-thumb" aria-hidden="true"></span>
             <button type="button" class="tray-btn is-active" data-mode="anti_overlap">Anti-Overlap</button>
+            <button type="button" class="tray-btn" data-mode="max_diversity">Max Diversity</button>
             <button type="button" class="tray-btn" data-mode="balanced">Balanced</button>
             <button type="button" class="tray-btn" data-mode="crypto_core">Crypto</button>
             <button type="button" class="tray-btn" data-mode="ai_tech">AI &amp; Tech</button>
             <button type="button" class="tray-btn" data-mode="custom">Custom</button>
           </div>
 
+          <!-- Proactive Size / Pool Impact Warnings -->
+          <div class="size-warnings-stack is-hidden" id="sizeWarningsStack"></div>
+
           <!-- Live Flagship Allocation Cards -->
           <div class="alloc-list-head">
             <span class="mini-label">Recommended Split</span>
-            <span class="mono-sm muted" id="allocCustomSumNote">4 verified flagships</span>
+            <span class="mono-sm muted" id="allocCustomSumNote">3 active flagships · 0% overlap</span>
           </div>
 
           <div class="alloc-cards" id="allocCardsList">
@@ -192,8 +229,8 @@
           <!-- Guided Batch Zap Footer -->
           <div class="alloc-footer-bar">
             <div class="alloc-footer-meta">
-              <div class="mono-sm" id="batchSummaryLine">4 baskets · 10.00 HYPE total</div>
-              <div class="sym-sub">Official <code class="inline-code">CompositeZapV3</code> · unspent HYPE auto-refunds</div>
+              <div class="mono-sm" id="batchSummaryLine">3 baskets · 10.00 HYPE total</div>
+              <div class="sym-sub">Official <code class="inline-code">CompositeZapV3</code> · live simulated before signing</div>
             </div>
             <button type="button" class="btn-loom-glow" id="zapAllBtn">
               <span>Zap full split</span>
@@ -209,9 +246,16 @@
               <h2 class="panel-title">Look-Through Loom</h2>
               <p class="panel-sub">Hover any allocation card or asset to spotlight live exposure flow.</p>
             </div>
-            <div class="loom-legend">
-              <span class="legend-item"><i class="swatch swatch-base"></i>Single</span>
-              <span class="legend-item"><i class="swatch swatch-overlap"></i>Overlap</span>
+            <div class="loom-header-right">
+              <div class="recessed-tray loom-view-tray is-hidden" id="loomViewTray" role="tablist" aria-label="Loom view scope">
+                <span class="tray-thumb" aria-hidden="true"></span>
+                <button type="button" class="tray-btn is-active" data-lview="new">New Split</button>
+                <button type="button" class="tray-btn" data-lview="combined">Combined</button>
+              </div>
+              <div class="loom-legend">
+                <span class="legend-item"><i class="swatch swatch-base"></i>Single</span>
+                <span class="legend-item"><i class="swatch swatch-overlap"></i>Overlap</span>
+              </div>
             </div>
           </div>
 
@@ -222,15 +266,16 @@
               <span class="mono-sm cobalt-text" id="macroEquityLabel">US Equity &amp; AI —%</span>
             </div>
             <div class="macro-track">
-              <div class="macro-fill-crypto" id="macroCryptoFill" style="width:30%"></div>
-              <div class="macro-fill-equity" id="macroEquityFill" style="width:70%"></div>
+              <div class="macro-fill-crypto" id="macroCryptoFill" style="width:35%"></div>
+              <div class="macro-fill-equity" id="macroEquityFill" style="width:65%"></div>
             </div>
           </div>
 
-          <!-- Living Animated SVG Loom Diagram -->
+          <!-- Living Animated SVG Loom Diagram (Responsive on Desktop & Mobile!) -->
           <div class="loom-stage-inline" id="mixLoomStage">
             <div class="loading-skeleton">Weaving live Elysium basket weights…</div>
           </div>
+          <div class="loom-mobile-list" id="mixLoomMobileList"></div>
 
           <!-- Compact Comparison & Pairwise Shared Legs Footer -->
           <div class="loom-proof-strip">
@@ -329,7 +374,7 @@
             <div class="ledger-sub" id="xrayOverlapSub">—</div>
           </div>
           <div class="ledger-cell">
-            <div class="ledger-label">Unclaimed Rewards Inside</div>
+            <div class="ledger-label">Rewards Inside Baskets</div>
             <div class="ledger-value" id="xrayRewardsUsd">—</div>
             <div class="ledger-sub" id="xrayNativeHype">—</div>
           </div>
@@ -368,6 +413,7 @@
                 </div>
               </div>
               <div class="loom-stage-inline" id="xrayLoomStage"></div>
+              <div class="loom-mobile-list" id="xrayLoomMobileList"></div>
             </div>
           </div>
 
@@ -519,6 +565,6 @@
 
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=7" defer></script>
+  <script src="/static/app.js?v=8" defer></script>
 </body>
 </html>

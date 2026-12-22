@@ -55,6 +55,7 @@ def run_once(
     wallet: str | None,
     seen_txs: set[str],
     webhook: str,
+    seed_only: bool = False,
 ) -> list[str]:
     base = api_base.rstrip("/")
     flow = fetch_json(f"{base}/api/flow?limit=60")
@@ -63,14 +64,26 @@ def run_once(
     counts = flow.get("counts", {})
     alerts: list[str] = []
 
+    mode_tag = " [BASELINE SEED]" if seed_only else ""
     print(
-        f"[Montra Loom Flow] Elysium #{int(reg.get('blockNumber', 0)):,} | "
+        f"[Montra Loom Flow]{mode_tag} Elysium #{int(reg.get('blockNumber', 0)):,} | "
         f"HYPE=${float(flow.get('hypeUsd', 0)):.2f} | "
         f"{mh.get('label', '')} ({mh.get('nyTime', '')}) | "
         f"{counts.get('lp', 0)} LP, {counts.get('arb', 0)} Arb"
     )
 
-    for ev in flow.get("events", []):
+    events = flow.get("events", [])
+    if seed_only:
+        seeded = 0
+        for ev in events:
+            txh = ev.get("txHash") or ev.get("id")
+            if txh:
+                seen_txs.add(txh)
+                seeded += 1
+        print(f"  · Baseline seeded with {seeded} existing events (alerting on new on-chain events only).")
+        return []
+
+    for ev in events:
         txh = ev.get("txHash") or ev.get("id")
         if not txh or txh in seen_txs:
             continue
@@ -117,13 +130,27 @@ def main() -> int:
 
     seen: set[str] = set()
     if args.once:
-        run_once(args.api, args.min_lp_hype, args.wallet, seen, args.webhook)
+        run_once(args.api, args.min_lp_hype, args.wallet, seen, args.webhook, seed_only=False)
         return 0
+
+    poll_interval = max(10, args.interval)
+    seeded = False
+    backoff = 5
 
     try:
         while True:
-            run_once(args.api, args.min_lp_hype, args.wallet, seen, args.webhook)
-            time.sleep(max(10, args.interval))
+            try:
+                if not seeded:
+                    run_once(args.api, args.min_lp_hype, args.wallet, seen, args.webhook, seed_only=True)
+                    seeded = True
+                else:
+                    run_once(args.api, args.min_lp_hype, args.wallet, seen, args.webhook, seed_only=False)
+                backoff = 5
+                time.sleep(poll_interval)
+            except Exception as exc:
+                print(f"[Montra Loom Flow] Transient poll error: {exc} — retrying in {backoff}s", file=sys.stderr)
+                time.sleep(backoff)
+                backoff = min(60, backoff * 2)
     except KeyboardInterrupt:
         print("\n[Montra Loom Flow] Stopped cleanly.")
         return 0

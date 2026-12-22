@@ -30,6 +30,12 @@ MONTRA_REGISTRY_ADDRESS = "0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7"
 MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 WHYPE_ADDRESS = "0xbA876237B0F021A6c6D852d6c26E107997cC5E81"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+SIMULATION_DUMMY_RECIPIENT = "0x0000000000000000000000000000000000000001"
+BURN_SENTINEL_ADDRESSES = {
+    ZERO_ADDRESS,
+    "0x0000000000000000000000000000000000000001",
+    "0x000000000000000000000000000000000000dead",
+}
 
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
@@ -344,11 +350,89 @@ def decode_aggregate3_result(hex_result: str) -> list[tuple[bool, bytes]]:
     return results
 
 
-# --- Live Elysium JSON-RPC Client ---
+# --- Live Elysium JSON-RPC Client & Pre-Sign Transaction Simulator ---
+
+
+def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str] | None = None) -> dict[str, Any]:
+    """Decode Montra CompositeZapV3 / EVM revert payloads into clear user-facing diagnostics."""
+    err = rpc_error or {}
+    raw_msg = str(err.get("message") or "Execution reverted on Elysium.")
+    data_hex = str(err.get("data") or "")
+
+    # 1. Native balance insufficient funds check from Elysium node
+    m_insuf = re.search(r"have\s+(\d+)\s+want\s+(\d+)", raw_msg)
+    if "insufficient funds" in raw_msg.lower():
+        have_hype = round(int(m_insuf.group(1)) / 1e18, 4) if m_insuf else None
+        want_hype = round(int(m_insuf.group(2)) / 1e18, 4) if m_insuf else None
+        msg = (
+            f"Wallet has {have_hype:.4f} HYPE, needs at least {want_hype:.4f} HYPE (max cap + gas)."
+            if (have_hype is not None and want_hype is not None)
+            else "Wallet has insufficient HYPE for this transaction cap + gas."
+        )
+        return {
+            "code": "InsufficientFunds",
+            "insufficientFunds": True,
+            "haveHype": have_hype,
+            "wantHype": want_hype,
+            "message": msg,
+        }
+
+    # 2. CompositeZapV3 SpendExceeded(uint256 legIndex, uint256 spent, uint256 maxSpend) -> 0x26c4c2fa
+    if data_hex.startswith("0x26c4c2fa") and len(data_hex) >= 10 + 192:
+        raw = bytes.fromhex(data_hex[10:])
+        leg_idx = int.from_bytes(raw[0:32], "big")
+        spent_wei = int.from_bytes(raw[32:64], "big")
+        max_wei = int.from_bytes(raw[64:96], "big")
+        leg_sym = leg_symbols[leg_idx] if (leg_symbols and 0 <= leg_idx < len(leg_symbols)) else f"leg #{leg_idx}"
+        spent_hype = spent_wei / 1e18
+        max_hype = max_wei / 1e18
+        over_pct = ((spent_wei - max_wei) / max_wei * 100.0) if max_wei > 0 else 0.0
+        return {
+            "code": "SpendExceeded",
+            "insufficientFunds": False,
+            "legIndex": leg_idx,
+            "legSymbol": leg_sym,
+            "spentHype": round(spent_hype, 4),
+            "maxSpendHype": round(max_hype, 4),
+            "overagePct": round(over_pct, 2),
+            "message": (
+                f"Slippage cap exceeded on {leg_sym}: live pool route needs {spent_hype:.4f} HYPE "
+                f"vs {max_hype:.4f} HYPE max cap (+{over_pct:.2f}%). Increase slippage or lower allocation size."
+            ),
+        }
+
+    # 3. Standard Solidity Error(string) -> 0x08c379a0
+    if data_hex.startswith("0x08c379a0") and len(data_hex) >= 10 + 128:
+        try:
+            raw = bytes.fromhex(data_hex[10:])
+            str_off = int.from_bytes(raw[0:32], "big")
+            str_len = int.from_bytes(raw[str_off : str_off + 32], "big")
+            reason = raw[str_off + 32 : str_off + 32 + str_len].decode("utf-8", errors="replace")
+            return {
+                "code": "RevertString",
+                "insufficientFunds": False,
+                "message": f"Contract reverted: {reason}",
+            }
+        except Exception:
+            pass
+
+    return {
+        "code": "ExecutionReverted",
+        "insufficientFunds": False,
+        "data": data_hex or None,
+        "message": f"Simulation reverted: {raw_msg}" + (f" ({data_hex[:10]})" if data_hex.startswith("0x") else ""),
+    }
+
+
+def montra_recommended_gas(estimated_gas: int) -> int:
+    """Official Montra integration gas sizing: ceil(estimate * 1.5) + 150,000."""
+    return ((int(estimated_gas) * 3) + 1) // 2 + 150_000
 
 
 class ElysiumRPCError(RuntimeError):
-    pass
+    def __init__(self, message: str, rpc_error: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.rpc_error = rpc_error or {}
 
 
 class ElysiumRPC:
@@ -375,8 +459,93 @@ class ElysiumRPC:
             raise ElysiumRPCError(f"RPC {method} failed: {exc}") from exc
 
         if "error" in body and body["error"]:
-            raise ElysiumRPCError(f"RPC {method} error: {body['error']}")
+            raise ElysiumRPCError(f"RPC {method} error: {body['error']}", rpc_error=body["error"])
         return body.get("result")
+
+    def simulate_tx(
+        self,
+        to: str,
+        data: str,
+        value_wei: int = 0,
+        sender: str | None = None,
+        leg_symbols: list[str] | None = None,
+        decode_zap_spend: bool = False,
+        require_sender_for_route: bool = False,
+    ) -> dict[str, Any]:
+        """Simulate transaction via live eth_call + eth_estimateGas and compute Montra 1.5x + 150k gas."""
+        base_call: dict[str, Any] = {"to": normalize_address(to), "data": data}
+        if value_wei > 0:
+            base_call["value"] = hex(value_wei)
+
+        route_call = dict(base_call)
+        if require_sender_for_route and sender:
+            route_call["from"] = normalize_address(sender)
+
+        route_ok = False
+        spent_legs_wei: list[int] | None = None
+        est_gas: int | None = None
+        decoded_err: dict[str, Any] | None = None
+
+        try:
+            res_hex = self.call("eth_call", [route_call, "latest"])
+            route_ok = True
+            if decode_zap_spend and res_hex and res_hex.startswith("0x") and len(res_hex) > 10:
+                spent_legs_wei = decode_uint256_array(bytes.fromhex(res_hex[2:]))
+        except ElysiumRPCError as exc:
+            decoded_err = decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
+
+        if route_ok:
+            try:
+                gas_hex = self.call("eth_estimateGas", [route_call, "latest"])
+                est_gas = int(gas_hex, 16)
+            except ElysiumRPCError:
+                est_gas = None
+
+        # Sender-specific eth_call preflight (required by Montra /docs/integrate)
+        sender_ok = route_ok
+        insufficient_funds = False
+        sender_err: dict[str, Any] | None = None
+        if sender and not require_sender_for_route:
+            sender_call = dict(base_call)
+            sender_call["from"] = normalize_address(sender)
+            try:
+                self.call("eth_call", [sender_call, "latest"])
+                sender_ok = True
+                if est_gas is None:
+                    try:
+                        est_gas = int(self.call("eth_estimateGas", [sender_call, "latest"]), 16)
+                    except ElysiumRPCError:
+                        pass
+            except ElysiumRPCError as exc:
+                sender_ok = False
+                sender_err = decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
+                insufficient_funds = bool(sender_err.get("insufficientFunds"))
+        elif require_sender_for_route and decoded_err:
+            insufficient_funds = bool(decoded_err.get("insufficientFunds"))
+
+        rec_gas = montra_recommended_gas(est_gas) if est_gas else None
+        active_err = decoded_err if not route_ok else sender_err
+        ok = bool(route_ok and sender_ok)
+
+        if ok:
+            msg = f"Simulation passed on Elysium (est. {est_gas:,} gas · limit {rec_gas:,})." if (est_gas and rec_gas) else "Simulation passed on Elysium."
+        else:
+            msg = (active_err or {}).get("message") or "Simulation failed on Elysium."
+
+        return {
+            "ok": ok,
+            "routeOk": route_ok,
+            "senderOk": sender_ok,
+            "senderChecked": bool(sender),
+            "insufficientFunds": insufficient_funds,
+            "estimatedGas": est_gas,
+            "gasLimit": hex(rec_gas) if rec_gas else None,
+            "gasLimitDec": rec_gas,
+            "spentPerLegWei": spent_legs_wei,
+            "spentTotalHype": round(sum(spent_legs_wei) / 1e18, 6) if spent_legs_wei else None,
+            "decodedError": active_err,
+            "message": msg,
+        }
 
     def batch(self, requests: list[tuple[str, list[Any]]]) -> list[Any]:
         payload = json.dumps(

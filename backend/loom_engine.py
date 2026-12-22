@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 
 from .montra_client import MontraClient
 from .rpc_engine import (
+    BURN_SENTINEL_ADDRESSES,
     ELYSIUM_EXPLORER_URL,
+    SIMULATION_DUMMY_RECIPIENT,
     WHYPE_ADDRESS,
     ElysiumRPC,
     checksum_address,
@@ -32,10 +34,25 @@ DYNAMIC_FEE_FLAG = 8388608  # 0x800000 Uniswap v4 dynamic fee hook flag
 STABLE_SYMBOLS = {"USDC", "USDT", "DAI", "USDE", "USDS", "FEUSD"}
 EQUITY_PREFIXES = ("EQ", "wSPY", "wQQQ", "wNVDA", "wAAPL", "wMSFT", "wTSLA", "wAMZN", "wGOOG", "wMETA")
 
-# Well-known NYSE/NASDAQ full-day holidays in Dec 2026 / Jan 2027
+# NYSE/NASDAQ full-day holidays and 13:00 ET early-close sessions (2026–2027)
 US_HOLIDAYS = {
-    (2026, 12, 25),
-    (2027, 1, 1),
+    (2026, 12, 25),  # Christmas Day
+    (2027, 1, 1),    # New Year's Day
+    (2027, 1, 18),   # MLK Jr. Day
+    (2027, 2, 15),   # Presidents' Day
+    (2027, 3, 26),   # Good Friday
+    (2027, 5, 31),   # Memorial Day
+    (2027, 6, 18),   # Juneteenth (observed)
+    (2027, 7, 5),    # Independence Day (observed)
+    (2027, 9, 6),    # Labor Day
+    (2027, 11, 25),  # Thanksgiving
+    (2027, 12, 24),  # Christmas (observed)
+}
+US_EARLY_CLOSE_DATES = {
+    (2026, 11, 27),  # Day after Thanksgiving (13:00 ET close)
+    (2026, 12, 24),  # Christmas Eve (13:00 ET close)
+    (2027, 7, 2),    # Day before Independence Day observed (13:00 ET close)
+    (2027, 11, 26),  # Day after Thanksgiving (13:00 ET close)
 }
 
 
@@ -54,29 +71,44 @@ def is_equity_symbol(symbol: str) -> bool:
 
 
 def get_us_market_status(now_utc: datetime | None = None) -> dict[str, Any]:
-    """Return accurate NYSE/NASDAQ trading hours status so users know when stock-backed spreads widen."""
+    """Return accurate NYSE/NASDAQ trading hours (including 13:00 ET early-close days like Dec 24)."""
     dt_utc = now_utc or datetime.now(timezone.utc)
     dt_ny = dt_utc.astimezone(NY_TZ)
     weekday = dt_ny.weekday()  # 0=Mon .. 6=Sun
     date_key = (dt_ny.year, dt_ny.month, dt_ny.day)
     minutes = dt_ny.hour * 60 + dt_ny.minute
+    is_early_close = date_key in US_EARLY_CLOSE_DATES
+    regular_close = 13 * 60 if is_early_close else 16 * 60
+    extended_close = 17 * 60 if is_early_close else 20 * 60
 
     if weekday >= 5 or date_key in US_HOLIDAYS:
         status = "closed"
         label = "US Equity Markets Closed"
         detail = "Weekend or US holiday — equity-backed composites (MEGACAP, ELON, COMPUTE) rely on off-hours books and may show wider spreads."
-    elif 9 * 60 + 30 <= minutes < 16 * 60:
+    elif 9 * 60 + 30 <= minutes < regular_close:
         status = "open"
-        label = "US Equity Markets Open"
-        detail = "Regular NYSE/NASDAQ session (09:30–16:00 ET) — stock leg liquidity is active."
+        label = "US Equity Early-Close Session" if is_early_close else "US Equity Markets Open"
+        detail = (
+            "NYSE/NASDAQ early-close session (09:30–13:00 ET) — regular liquidity ends early at 13:00 ET today."
+            if is_early_close
+            else "Regular NYSE/NASDAQ session (09:30–16:00 ET) — stock leg liquidity is active."
+        )
     elif 4 * 60 <= minutes < 9 * 60 + 30:
         status = "extended"
         label = "US Pre-Market Session"
-        detail = "Pre-market hours (04:00–09:30 ET) — stock-backed composite spreads can widen before 09:30 ET open."
-    elif 16 * 60 <= minutes < 20 * 60:
+        detail = (
+            "Pre-market on an early-close day (04:00–09:30 ET; regular session closes at 13:00 ET) — spreads can widen before open."
+            if is_early_close
+            else "Pre-market hours (04:00–09:30 ET) — stock-backed composite spreads can widen before 09:30 ET open."
+        )
+    elif regular_close <= minutes < extended_close:
         status = "extended"
-        label = "US After-Hours Session"
-        detail = "After-hours trading (16:00–20:00 ET) — stock-backed composite books may be thinner than regular hours."
+        label = "US After-Hours (Early Close)" if is_early_close else "US After-Hours Session"
+        detail = (
+            "NYSE/NASDAQ closed early at 13:00 ET today (after-hours 13:00–17:00 ET) — equity-backed spreads may widen significantly."
+            if is_early_close
+            else "After-hours trading (16:00–20:00 ET) — stock-backed composite books may be thinner than regular hours."
+        )
     else:
         status = "closed"
         label = "US Equity Markets Closed"
@@ -88,6 +120,7 @@ def get_us_market_status(now_utc: datetime | None = None) -> dict[str, Any]:
         "detail": detail,
         "nyTime": dt_ny.strftime("%a %H:%M %Z"),
         "isRegularOpen": status == "open",
+        "isEarlyCloseDay": is_early_close,
     }
 
 
@@ -131,6 +164,7 @@ def _summarize_composite(c: dict[str, Any], collisions: dict[str, int]) -> dict[
     rewards = c.get("rewardsInside") or []
     stranded = c.get("stranded") or []
     sym = c.get("symbol") or ""
+    is_house_impersonator = bool(c.get("house")) and not bool(c.get("byMontra"))
 
     has_equity = any(is_equity_symbol(l.get("symbol", "")) for l in legs)
     rewards_usd = sum(_safe_float(r.get("usd")) for r in rewards)
@@ -140,6 +174,8 @@ def _summarize_composite(c: dict[str, Any], collisions: dict[str, int]) -> dict[
     premium_bps = pool.get("premiumBps")
 
     flags: list[str] = []
+    if is_house_impersonator:
+        flags.append("house_impersonator")
     if stranded:
         flags.append("stranded_rewards")
     if collisions.get(sym.upper(), 0) > 1 and not c.get("byMontra"):
@@ -158,6 +194,10 @@ def _summarize_composite(c: dict[str, Any], collisions: dict[str, int]) -> dict[
         "name": c.get("name") or sym,
         "symbol": sym,
         "byMontra": bool(c.get("byMontra")),
+        "house": bool(c.get("house")),
+        "isHouseLookalike": is_house_impersonator,
+        "barred": bool(c.get("barred")),
+        "nameShared": bool(c.get("nameShared")),
         "heldUsd": round(_safe_float(c.get("heldUsd")), 2),
         "holders": int(c.get("holders") or 0),
         "navUsd": round(_safe_float(val.get("usd")), 4),
@@ -519,6 +559,12 @@ class LoomEngine:
                     "usd": round(leg["usd"], 2),
                 })
 
+            if summary["isHouseLookalike"]:
+                warnings.append({
+                    "severity": "high",
+                    "title": f"Unofficial lookalike composite: {summary['symbol']} mimics Montra naming",
+                    "detail": "Montra's API flags this non-official composite as mimicking Montra house branding (house=true). Always verify the contract address before buying.",
+                })
             if summary["strandedCount"] > 0:
                 warnings.append({
                     "severity": "high",
@@ -537,6 +583,8 @@ class LoomEngine:
                 "symbol": summary["symbol"],
                 "name": summary["name"],
                 "byMontra": summary["byMontra"],
+                "house": summary["house"],
+                "isHouseLookalike": summary["isHouseLookalike"],
                 "shares": round(shares, 6),
                 "sharesWei": str(bal_wei),
                 "ownershipPct": round(ownership_pct, 4),
@@ -640,8 +688,8 @@ class LoomEngine:
         wallet_address: str | None = None,
         slippage_bps: int = 150,
     ) -> dict[str, Any]:
-        """Compute HHI-minimizing anti-overlap HYPE split across Montra's verified liquid flagships."""
-        budget_hype = max(0.1, min(100000.0, float(budget_hype)))
+        """Compute overlap-aware HYPE split across Montra's verified liquid flagships."""
+        budget_hype = max(0.01, min(100000.0, float(budget_hype)))
         slippage_bps = max(25, min(1000, int(slippage_bps)))
 
         composites = self.client.list_all_composites(show="all")
@@ -657,8 +705,9 @@ class LoomEngine:
         by_sym = {f["symbol"]: f for f in flagships}
         syms = [f["symbol"] for f in flagships]
 
-        # Optional existing holdings from wallet (so Mix Planner rebalances ON TOP of what user already holds!)
+        # Optional existing holdings from wallet (tracked per-basket & per-token for exact Before/After)
         existing_usd_by_token: dict[str, float] = defaultdict(float)
+        existing_sources_by_token: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         existing_total_usd = 0.0
         existing_wallet_summary: dict[str, Any] | None = None
 
@@ -667,41 +716,68 @@ class LoomEngine:
             existing_total_usd = w_report["totalPortfolioUsd"]
             for u in w_report["underlying"]:
                 existing_usd_by_token[u["symbol"]] += u["usd"]
+                for src in u.get("sources") or []:
+                    existing_sources_by_token[u["symbol"]][src["composite"]] += float(src.get("usd") or 0.0)
             existing_wallet_summary = {
                 "wallet": w_report["wallet"],
                 "existingUsd": w_report["totalPortfolioUsd"],
                 "beforeHhi": w_report["hhi"],
+                "beforeEffectiveAssets": w_report["effectiveAssets"],
+                "beforeOverlapCount": w_report["overlapCount"],
                 "beforeOverlapSharePct": w_report["overlapSharePct"],
                 "beforeMaxSingleSymbol": w_report["underlying"][0]["symbol"] if w_report["underlying"] else "-",
                 "beforeMaxSinglePct": w_report["underlying"][0]["sharePct"] if w_report["underlying"] else 0.0,
             }
 
         def evaluate_weights(w_map: dict[str, float]) -> tuple[float, dict[str, Any]]:
-            """Score combined portfolio (existing + new budget) by HHI + equity/crypto profile fit."""
+            """Score combined portfolio (existing + new budget) by HHI, true multi-basket overlap, and class fit."""
             comb_usd: dict[str, float] = defaultdict(float, existing_usd_by_token)
+            comb_baskets: dict[str, set[str]] = {
+                tok: set(b_map.keys()) for tok, b_map in existing_sources_by_token.items()
+            }
+            new_baskets: dict[str, int] = defaultdict(int)
+            new_usd: dict[str, float] = defaultdict(float)
             comb_total = existing_total_usd + budget_usd
             for sym, w in w_map.items():
-                if w <= 0 or sym not in by_sym:
+                if w <= 1e-6 or sym not in by_sym:
                     continue
                 alloc_usd = budget_usd * w
                 for leg in by_sym[sym]["legs"]:
-                    comb_usd[leg["symbol"]] += alloc_usd * (leg["weightPct"] / 100.0)
+                    tok = leg["symbol"]
+                    part = alloc_usd * (leg["weightPct"] / 100.0)
+                    comb_usd[tok] += part
+                    new_usd[tok] += part
+                    new_baskets[tok] += 1
+                    comb_baskets.setdefault(tok, set()).add(sym)
 
             hhi = 0.0
             crypto_pct = 0.0
             equity_pct = 0.0
             max_pct = 0.0
+            comb_overlap_pct = 0.0
+            new_overlap_pct = 0.0
             for tok, u_usd in comb_usd.items():
                 pct = (u_usd / comb_total) * 100.0 if comb_total > 0 else 0.0
                 hhi += pct * pct
                 max_pct = max(max_pct, pct)
+                if len(comb_baskets.get(tok, set())) >= 2:
+                    comb_overlap_pct += pct
                 if is_equity_symbol(tok):
                     equity_pct += pct
                 else:
                     crypto_pct += pct
-            return hhi, {"cryptoPct": crypto_pct, "equityPct": equity_pct, "maxPct": max_pct}
+            for tok, n_usd in new_usd.items():
+                if new_baskets[tok] >= 2 and budget_usd > 0:
+                    new_overlap_pct += (n_usd / budget_usd) * 100.0
+            return hhi, {
+                "cryptoPct": crypto_pct,
+                "equityPct": equity_pct,
+                "maxPct": max_pct,
+                "overlapPct": comb_overlap_pct,
+                "newOverlapPct": new_overlap_pct,
+            }
 
-        # Optimize weights across the 4 flagships using a clean 5%-step simplex grid
+        # Optimize weights across the 4 flagships using a clean 5%-step simplex grid (1,771 exact points)
         chosen_weights: dict[str, float] = {}
         if mode == "custom" and custom_weights:
             raw_sum = sum(max(0.0, float(custom_weights.get(s, 0.0))) for s in syms)
@@ -725,17 +801,23 @@ class LoomEngine:
                         } if len(syms) == 4 else {s: 1.0 / len(syms) for s in syms}
 
                         hhi, stats = evaluate_weights(cand)
-                        # Apply theme constraints gently so optimizer minimizes HHI inside user's preference
                         penalty = 0.0
-                        if mode == "balanced":
-                            # Target ~50% crypto / ~50% equities
-                            penalty = ((stats["cryptoPct"] - 50.0) ** 2) * 0.9
+                        if mode == "anti_overlap":
+                            # Strictly eliminate doubled underlying exposure (0% overlap on clean splits) while minimizing HHI
+                            penalty = stats["newOverlapPct"] * 35.0 + stats["overlapPct"] * 12.0
+                        elif mode == "max_diversity":
+                            # Pure HHI minimization across all 4 flagships
+                            penalty = 0.0
+                        elif mode == "balanced":
+                            # Target ~50% crypto / ~50% US equities without doubling up
+                            penalty = ((stats["cryptoPct"] - 50.0) ** 2) * 2.0 + stats["newOverlapPct"] * 18.0
                         elif mode == "crypto_core":
-                            if stats["cryptoPct"] < 55.0:
-                                penalty = ((55.0 - stats["cryptoPct"]) ** 2) * 3.0
+                            if stats["cryptoPct"] < 60.0:
+                                penalty = ((60.0 - stats["cryptoPct"]) ** 2) * 3.0
+                            penalty += stats["newOverlapPct"] * 14.0
                         elif mode == "ai_tech":
-                            if stats["equityPct"] < 70.0:
-                                penalty = ((70.0 - stats["equityPct"]) ** 2) * 3.0
+                            if stats["equityPct"] < 85.0:
+                                penalty = ((85.0 - stats["equityPct"]) ** 2) * 3.0
                         # Small nudge to avoid micro 5% dust allocations if unnecessary
                         dust = sum(1 for v in cand.values() if 0 < v < 0.10) * 18.0
                         score = hhi + penalty + dust
@@ -749,17 +831,17 @@ class LoomEngine:
         naive_metrics = _compute_exposure_metrics(naive_weights, by_sym, total_usd=budget_usd)
         planned_new_metrics = _compute_exposure_metrics(chosen_weights, by_sym, total_usd=budget_usd)
 
-        # Combined after-purchase underlying (existing wallet + planned new split)
+        # Combined after-purchase underlying (true per-basket union of existing wallet + planned new split)
         combined_rows: list[dict[str, Any]] = []
         comb_map: dict[str, dict[str, Any]] = {}
         comb_total = existing_total_usd + budget_usd
-        for tok, u_usd in existing_usd_by_token.items():
+        for tok, b_map in existing_sources_by_token.items():
             comb_map[tok] = {
                 "symbol": tok,
                 "assetClass": classify_asset(tok),
-                "existingUsd": u_usd,
+                "existingUsd": sum(b_map.values()),
                 "addedUsd": 0.0,
-                "sources": [{"composite": "Existing Wallet", "usd": round(u_usd, 2)}] if u_usd > 0 else [],
+                "baskets": defaultdict(float, b_map),
             }
         for sym, w in chosen_weights.items():
             if w <= 1e-6 or sym not in by_sym:
@@ -774,23 +856,31 @@ class LoomEngine:
                         "assetClass": leg["assetClass"],
                         "existingUsd": 0.0,
                         "addedUsd": 0.0,
-                        "sources": [],
+                        "baskets": defaultdict(float),
                     }
                 comb_map[tok]["addedUsd"] += part
-                comb_map[tok]["sources"].append({"composite": sym, "usd": round(part, 2)})
+                comb_map[tok]["baskets"][sym] += part
 
         comb_hhi = 0.0
         comb_overlap_pct = 0.0
         comb_overlap_count = 0
+        comb_basket_totals: dict[str, float] = defaultdict(float)
         for tok, row in sorted(comb_map.items(), key=lambda x: -(x[1]["existingUsd"] + x[1]["addedUsd"])):
             tot_u = row["existingUsd"] + row["addedUsd"]
             pct = (tot_u / comb_total) * 100.0 if comb_total > 0 else 0.0
             comb_hhi += pct * pct
-            for s in row["sources"]:
-                s["sharePct"] = round((s["usd"] / comb_total) * 100.0, 2) if comb_total > 0 else 0.0
-            basket_srcs = [s for s in row["sources"] if s["composite"] != "Existing Wallet"]
-            is_ov = len(basket_srcs) >= 2 or (row["existingUsd"] > 0 and row["addedUsd"] > 0 and len(row["sources"]) >= 2)
-            if len(basket_srcs) >= 2:
+            srcs = []
+            for b_sym, b_usd in sorted(row["baskets"].items(), key=lambda x: -x[1]):
+                if b_usd <= 1e-6:
+                    continue
+                comb_basket_totals[b_sym] += b_usd
+                srcs.append({
+                    "composite": b_sym,
+                    "usd": round(b_usd, 2),
+                    "sharePct": round((b_usd / comb_total) * 100.0, 2) if comb_total > 0 else 0.0,
+                })
+            is_ov = len(srcs) >= 2
+            if is_ov:
                 comb_overlap_pct += pct
                 comb_overlap_count += 1
             combined_rows.append({
@@ -798,14 +888,27 @@ class LoomEngine:
                 "assetClass": row["assetClass"],
                 "existingUsd": round(row["existingUsd"], 2),
                 "addedUsd": round(row["addedUsd"], 2),
+                "usd": round(tot_u, 2),
                 "totalUsd": round(tot_u, 2),
                 "sharePct": round(pct, 2),
                 "isOverlap": is_ov,
-                "sources": sorted(row["sources"], key=lambda x: -x["sharePct"]),
+                "sourceCount": len(srcs),
+                "sources": srcs,
             })
 
-        # Build execution legs per recommended flagship
+        comb_top = combined_rows[0] if combined_rows else {"symbol": "-", "sharePct": 0.0}
+        comb_baskets_summary = [
+            {
+                "symbol": b_sym,
+                "usd": round(b_usd, 2),
+                "weightPct": round((b_usd / comb_total) * 100.0, 1) if comb_total > 0 else 0.0,
+            }
+            for b_sym, b_usd in sorted(comb_basket_totals.items(), key=lambda x: -x[1])
+        ]
+
+        # Build execution legs per recommended flagship + proactive size/slippage warnings
         allocations: list[dict[str, Any]] = []
+        size_warnings: list[str] = []
         for sym in syms:
             w = chosen_weights.get(sym, 0.0)
             comp = by_sym[sym]
@@ -815,6 +918,13 @@ class LoomEngine:
 
             prem = comp["premiumBps"]
             depth = comp["depthHype"]
+            size_warn = None
+            if alloc_hype >= 15.0:
+                size_warn = f"{sym} ({alloc_hype:.1f} HYPE) is large for underlying Uniswap v4 leg liquidity — expect higher price impact; consider >= 2.5%–5% slippage or smaller tranches."
+                size_warnings.append(size_warn)
+            elif alloc_hype > 0 and depth > 0 and alloc_hype > depth * 1.5 and alloc_hype >= 6.0:
+                size_warn = f"{sym} ({alloc_hype:.1f} HYPE) exceeds pool depth ({depth:.1f} HYPE); Zap In will verify exact leg slippage via live simulation."
+
             if alloc_hype <= 0:
                 route_rec = "Skip (0%)"
                 route_reason = "Omitted to prevent doubling exposure to already-covered stocks."
@@ -844,6 +954,7 @@ class LoomEngine:
                 "hasEquityLegs": comp["hasEquityLegs"],
                 "routeRecommendation": route_rec,
                 "routeReason": route_reason,
+                "sizeWarning": size_warn,
                 "montraUrl": comp["montraUrl"],
                 "legs": comp["legs"],
             })
@@ -857,6 +968,7 @@ class LoomEngine:
             "marketHours": market_hours,
             "registry": registry,
             "existingWallet": existing_wallet_summary,
+            "sizeWarnings": size_warnings,
             "allocations": allocations,
             "plannedExposure": planned_new_metrics,
             "combinedExposure": {
@@ -865,6 +977,9 @@ class LoomEngine:
                 "effectiveAssets": round(10000.0 / comb_hhi, 2) if comb_hhi > 0 else 0.0,
                 "overlapCount": comb_overlap_count,
                 "overlapSharePct": round(comb_overlap_pct, 2),
+                "maxSingleSymbol": comb_top["symbol"],
+                "maxSinglePct": comb_top["sharePct"],
+                "baskets": comb_baskets_summary,
                 "underlying": combined_rows,
             },
             "comparisonVsNaive": {
@@ -880,10 +995,10 @@ class LoomEngine:
             },
         }
 
-    # --- Official Verified Montra Transaction Calldata Builders ---
+    # --- Official Verified Montra Transaction Calldata Builders (With Live Simulation & Montra Gas) ---
 
-    def build_harvest_tx(self, composite_address: str) -> dict[str, Any]:
-        """Build verified Composite.harvest(safeMask) calldata with per-bit revert protection."""
+    def build_harvest_tx(self, composite_address: str, sender_address: str | None = None) -> dict[str, Any]:
+        """Build verified Composite.harvest(safeMask) calldata with per-bit revert protection & live simulation."""
         registry = self.rpc.get_verified_registry()
         norm = normalize_address(composite_address)
         if not self.rpc.verify_is_composite(registry["compositeFactory"], norm):
@@ -899,15 +1014,33 @@ class LoomEngine:
             raise ValueError("All claimMask bits currently revert on-chain; harvesting is paused to protect gas.")
 
         calldata = encode_harvest(bit_check["safeMask"])
+        norm_sender = normalize_address(sender_address) if sender_address else None
+        sim = self.rpc.simulate_tx(
+            to=norm,
+            data=calldata,
+            value_wei=0,
+            sender=norm_sender,
+            require_sender_for_route=False,
+        )
         return {
             "action": "harvest",
+            "signable": bool(norm_sender and sim["ok"]),
             "chainId": registry["chainId"],
             "to": checksum_address(norm),
+            "recipient": checksum_address(norm_sender) if norm_sender else None,
+            "sender": checksum_address(norm_sender) if norm_sender else None,
             "value": "0x0",
-            "data": calldata,
+            "data": calldata if norm_sender else None,
+            "calldataBytes": (len(calldata) - 2) // 2,
+            "estimatedGas": sim["estimatedGas"],
+            "gasLimit": sim["gasLimit"],
+            "gasLimitDec": sim["gasLimitDec"],
+            "simulation": sim,
             "verifiedContract": True,
             "contractLabel": f"Official Montra Composite ({detail.get('symbol')})",
             "registryProof": registry["registry"],
+            "composite": checksum_address(norm),
+            "symbol": detail.get("symbol"),
             "safeMask": bit_check["safeMask"],
             "healthyBits": bit_check["healthyBits"],
             "revertingBits": bit_check["revertingBits"],
@@ -926,10 +1059,12 @@ class LoomEngine:
         shares_pct: float = 100.0,
         slippage_bps: int = 100,
     ) -> dict[str, Any]:
-        """Build verified Composite.redeem(shares, to, 0, minOut) calldata using live on-chain previewRedeem."""
+        """Build verified Composite.redeem(shares, to, 0, minOut) calldata with live sender simulation & harvest reminder."""
         registry = self.rpc.get_verified_registry()
         norm_comp = normalize_address(composite_address)
         norm_wallet = normalize_address(wallet_address)
+        if norm_wallet in BURN_SENTINEL_ADDRESSES:
+            raise ValueError("Cannot redeem to a burn or zero address.")
         if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
             raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
 
@@ -974,12 +1109,51 @@ class LoomEngine:
                 "usd": round((exp_amt / (10**dec)) * _safe_float(rec.get("usd")), 2),
             })
 
+        # Simulate redeem directly on behalf of norm_wallet (per Montra /docs/integrate)
+        sim = self.rpc.simulate_tx(
+            to=norm_comp,
+            data=calldata,
+            value_wei=0,
+            sender=norm_wallet,
+            require_sender_for_route=True,
+        )
+
+        # Check unharvested rewards inside — per Montra docs, unharvested rewards go to remaining holders on redeem!
+        rewards_inside = detail.get("rewardsInside") or []
+        rewards_usd = round(sum(_safe_float(r.get("usd")) for r in rewards_inside), 4)
+        claim_mask = int(detail.get("claimMask") or 0)
+        can_harvest_first = claim_mask > 0
+        has_unharvested = bool(can_harvest_first or rewards_usd > 0)
+
+        warnings: list[str] = []
+        if has_unharvested:
+            rew_txt = f" (~${rewards_usd:.4f} accrued)" if rewards_usd > 0 else ""
+            warnings.append(
+                f"Harvest before redeeming: {detail.get('symbol')} has claimable rewards{rew_txt}. "
+                "Any unharvested rewards when you redeem go to remaining holders."
+            )
+        warnings.append("Redeeming sends WHYPE (wrapped HYPE) and underlying ERC-20 tokens directly to your wallet.")
+
         return {
             "action": "redeem",
+            "signable": bool(sim["ok"]),
             "chainId": registry["chainId"],
             "to": checksum_address(norm_comp),
+            "recipient": checksum_address(norm_wallet),
+            "wallet": checksum_address(norm_wallet),
+            "sender": checksum_address(norm_wallet),
+            "composite": checksum_address(norm_comp),
+            "symbol": detail.get("symbol"),
             "value": "0x0",
             "data": calldata,
+            "calldataBytes": (len(calldata) - 2) // 2,
+            "estimatedGas": sim["estimatedGas"],
+            "gasLimit": sim["gasLimit"],
+            "gasLimitDec": sim["gasLimitDec"],
+            "simulation": sim,
+            "hasUnharvestedRewards": has_unharvested,
+            "canHarvestFirst": can_harvest_first,
+            "rewardsInsideUsd": rewards_usd,
             "verifiedContract": True,
             "contractLabel": f"Official Montra Composite ({detail.get('symbol')})",
             "registryProof": registry["registry"],
@@ -988,24 +1162,32 @@ class LoomEngine:
             "slippageBps": slippage_bps,
             "expectedOutputs": human_outputs,
             "summary": f"Redeem {shares_wei / 1e18:.4f} {detail.get('symbol')} in-kind into {len(human_outputs)} underlying tokens (pays WHYPE, never native HYPE).",
-            "warnings": [
-                "Redeeming sends WHYPE (wrapped HYPE) and underlying ERC-20 tokens directly to your wallet."
-            ],
+            "warnings": warnings,
         }
 
     def build_zap_in_tx(
         self,
         composite_address: str,
-        recipient_address: str,
+        recipient_address: str | None,
         hype_amount: float,
-        slippage_bps: int = 200,
+        slippage_bps: int = 150,
+        sender_address: str | None = None,
     ) -> dict[str, Any]:
-        """Build verified CompositeZapV3.zapIn(Buy) calldata from live recipe PoolKeys & Registry."""
+        """Build & live-simulate verified CompositeZapV3.zapIn(Buy). Preview mode never returns signable calldata."""
         registry = self.rpc.get_verified_registry()
         norm_comp = normalize_address(composite_address)
-        norm_to = normalize_address(recipient_address)
         if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
             raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+
+        is_preview = recipient_address is None or not str(recipient_address).strip()
+        if is_preview:
+            norm_to = SIMULATION_DUMMY_RECIPIENT
+            norm_sender = None
+        else:
+            norm_to = normalize_address(recipient_address)
+            if norm_to in BURN_SENTINEL_ADDRESSES:
+                raise ValueError("Refusing to build Zap calldata for a zero or burn recipient address. Connect a real wallet.")
+            norm_sender = normalize_address(sender_address) if sender_address else norm_to
 
         hype_amount = max(0.01, min(50000.0, float(hype_amount)))
         slippage_bps = max(50, min(1000, int(slippage_bps)))
@@ -1024,13 +1206,14 @@ class LoomEngine:
         rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
         leg_weight_map = {l["address"].lower(): _safe_float(l.get("weightBps")) / 10000.0 for l in (detail.get("legs") or [])}
 
-        # Target shares so total expected spend == hype_amount; msg.value includes slippage buffer (unspent HYPE refunds automatically)
+        # Target shares so total expected spend ~ hype_amount; msg.value includes exact user slippage cap
         target_shares = hype_amount / nav_hype
         shares_wei = max(10**12, int(target_shares * 1e18))
 
         routes: list[list[dict[str, Any]]] = []
         max_spend: list[int] = []
         route_summary: list[dict[str, Any]] = []
+        leg_symbols: list[str] = []
 
         for asset_addr in onchain_assets:
             rec = rec_map.get(asset_addr)
@@ -1038,9 +1221,11 @@ class LoomEngine:
                 raise ValueError(f"Missing route metadata for leg {asset_addr}.")
             w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
             leg_est_hype = hype_amount * w_frac
-            # Per-leg maxSpend adds slippage buffer + small fixed cushion for multi-hop rounding
+            # Per-leg maxSpend applies user's exact slippage buffer + tiny 0.001 HYPE rounding cushion
             leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + slippage_bps / 10000.0) * 1e18)) + (10**15)
             max_spend.append(leg_max_wei)
+            leg_sym = rec.get("symbol") or asset_addr[:8]
+            leg_symbols.append(leg_sym)
 
             if asset_addr == WHYPE_ADDRESS.lower():
                 routes.append([])
@@ -1048,7 +1233,7 @@ class LoomEngine:
             else:
                 hops = (rec.get("route") or {}).get("hops") or []
                 if not hops:
-                    raise ValueError(f"No live PoolKey route available for {rec.get('symbol', asset_addr)}.")
+                    raise ValueError(f"No live PoolKey route available for {leg_sym}.")
                 routes.append([
                     {
                         "currency0": h["currency0"],
@@ -1062,9 +1247,10 @@ class LoomEngine:
                 hop_desc = f"{len(hops)}-hop Uniswap v4 route"
 
             route_summary.append({
-                "symbol": rec.get("symbol") or asset_addr[:8],
+                "symbol": leg_sym,
                 "weightPct": round(w_frac * 100.0, 2),
                 "estHype": round(leg_est_hype, 4),
+                "simulatedHype": None,
                 "maxHype": round(leg_max_wei / 1e18, 4),
                 "route": hop_desc,
             })
@@ -1080,22 +1266,55 @@ class LoomEngine:
             deadline=deadline,
         )
 
+        # Live on-chain eth_call + eth_estimateGas simulation (per Montra /docs/integrate)
+        sim = self.rpc.simulate_tx(
+            to=registry["compositeZap"],
+            data=calldata,
+            value_wei=total_value_wei,
+            sender=norm_sender,
+            leg_symbols=leg_symbols,
+            decode_zap_spend=True,
+            require_sender_for_route=False,
+        )
+
+        spent_legs = sim.get("spentPerLegWei") or []
+        if len(spent_legs) == len(route_summary):
+            for row, s_wei in zip(route_summary, spent_legs):
+                row["simulatedHype"] = round(s_wei / 1e18, 4)
+
+        simulated_cost_hype = sim.get("spentTotalHype")
+        display_cost_hype = round(simulated_cost_hype, 4) if simulated_cost_hype is not None else round(hype_amount, 4)
         market_hours = get_us_market_status()
         has_eq = any(is_equity_symbol(r["symbol"]) for r in route_summary)
-        warnings = [
-            f"Unspent HYPE above actual leg execution cost is automatically refunded by CompositeZapV3 to {checksum_address(norm_to)[:10]}…."
-        ]
+
+        warnings: list[str] = []
+        if not is_preview:
+            warnings.append(
+                f"Unspent HYPE above actual leg execution cost is automatically refunded by CompositeZapV3 to {checksum_address(norm_to)[:10]}…."
+            )
         if has_eq and not market_hours["isRegularOpen"]:
-            warnings.append(f"{market_hours['label']}: consider using >= 2.0% slippage buffer or waiting for regular US market hours.")
+            warnings.append(f"{market_hours['label']}: consider using >= 2.5% slippage buffer or waiting for regular US market hours.")
 
         return {
             "action": "zapIn",
+            "previewOnly": is_preview,
+            "signable": bool((not is_preview) and sim["ok"]),
             "chainId": registry["chainId"],
             "to": registry["compositeZap"],
+            "recipient": None if is_preview else checksum_address(norm_to),
+            "sender": None if is_preview else checksum_address(norm_sender),
             "value": hex(total_value_wei),
             "valueHype": round(total_value_wei / 1e18, 4),
             "estCostHype": round(hype_amount, 4),
-            "data": calldata,
+            "simulatedCostHype": display_cost_hype,
+            "costDeltaPct": round(((display_cost_hype - hype_amount) / hype_amount) * 100.0, 2) if hype_amount > 0 else 0.0,
+            # NEVER return signable calldata in preview mode!
+            "data": None if is_preview else calldata,
+            "calldataBytes": (len(calldata) - 2) // 2,
+            "estimatedGas": sim["estimatedGas"],
+            "gasLimit": sim["gasLimit"],
+            "gasLimitDec": sim["gasLimitDec"],
+            "simulation": sim,
             "verifiedContract": True,
             "contractLabel": "Official Montra CompositeZapV3",
             "registryProof": registry["registry"],
@@ -1106,7 +1325,7 @@ class LoomEngine:
             "slippageBps": slippage_bps,
             "deadline": deadline,
             "legs": route_summary,
-            "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (est. {hype_amount:.3f} HYPE, max cap {total_value_wei / 1e18:.3f} HYPE).",
+            "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (sim. {display_cost_hype:.4f} HYPE, max cap {total_value_wei / 1e18:.4f} HYPE).",
             "warnings": warnings,
         }
 
@@ -1143,9 +1362,12 @@ class LoomEngine:
             "remove": ("LP Removed", "lp"),
             "mint": ("Minted", "mint"),
             "redeem": ("Redeemed", "redeem"),
+            "buy": ("Zap / Buy", "swap"),
+            "sell": ("Sell", "swap"),
             "pool_buy": ("Pool Buy", "swap"),
             "pool_sell": ("Pool Sell", "swap"),
             "harvest": ("Rewards Harvested", "reward"),
+            "create": ("Created", "other"),
         }
 
         feed: list[dict[str, Any]] = []
@@ -1182,6 +1404,7 @@ class LoomEngine:
                 "category": category,
                 "label": label,
                 "isAtomicArb": is_atomic,
+                "isHouseLookalike": bool(comp and comp.get("isHouseLookalike")),
                 "symbol": sym,
                 "composite": checksum_address(comp_addr) if comp_addr else "",
                 "shares": round(shares, 4),
@@ -1249,6 +1472,15 @@ class LoomEngine:
 
         accruing = sorted([s for s in summaries if s["rewardsInsideUsd"] > 0], key=lambda x: -x["rewardsInsideUsd"])
         stranded = [s for s in summaries if s["strandedCount"] > 0]
+        lookalikes = [s for s in summaries if s["isHouseLookalike"]]
+        if lookalikes:
+            lk_syms = ", ".join(s["symbol"] for s in lookalikes[:8])
+            notices.append({
+                "severity": "high",
+                "category": "house_lookalikes",
+                "title": f"{len(lookalikes)} unofficial composites mimic Montra branding (house flag)",
+                "detail": f"Flagged by Montra API as non-official lookalikes: {lk_syms}. Always check the official Registry & contract address before buying.",
+            })
 
         return {
             "registry": registry,
@@ -1265,6 +1497,7 @@ class LoomEngine:
             "notices": notices,
             "accruingComposites": accruing[:10],
             "strandedComposites": stranded[:10],
+            "lookalikeComposites": lookalikes[:10],
             "events": feed,
         }
 

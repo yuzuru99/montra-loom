@@ -55,6 +55,7 @@ class MixPlanRequest(BaseModel):
 
 class HarvestTxRequest(BaseModel):
     compositeAddress: str
+    senderAddress: str | None = None
 
 
 class RedeemTxRequest(BaseModel):
@@ -66,9 +67,10 @@ class RedeemTxRequest(BaseModel):
 
 class ZapInTxRequest(BaseModel):
     compositeAddress: str
-    recipientAddress: str
+    recipientAddress: str | None = None
+    senderAddress: str | None = None
     hypeAmount: float = Field(ge=0.01, le=50000.0)
-    slippageBps: int = Field(default=200, ge=50, le=1000)
+    slippageBps: int = Field(default=150, ge=50, le=1000)
 
 
 @app.get("/api/health")
@@ -127,8 +129,10 @@ async def post_plan(req: MixPlanRequest) -> dict[str, Any]:
 async def post_tx_harvest(req: HarvestTxRequest) -> dict[str, Any]:
     if not is_valid_address(req.compositeAddress):
         raise HTTPException(status_code=400, detail="Invalid composite address.")
+    if req.senderAddress and not is_valid_address(req.senderAddress):
+        raise HTTPException(status_code=400, detail="Invalid sender address.")
     try:
-        return await asyncio.to_thread(engine.build_harvest_tx, req.compositeAddress)
+        return await asyncio.to_thread(engine.build_harvest_tx, req.compositeAddress, req.senderAddress)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (MontraAPIError, ElysiumRPCError) as exc:
@@ -155,8 +159,12 @@ async def post_tx_redeem(req: RedeemTxRequest) -> dict[str, Any]:
 
 @app.post("/api/tx/zap-in")
 async def post_tx_zap_in(req: ZapInTxRequest) -> dict[str, Any]:
-    if not is_valid_address(req.compositeAddress) or not is_valid_address(req.recipientAddress):
-        raise HTTPException(status_code=400, detail="Invalid composite or recipient address.")
+    if not is_valid_address(req.compositeAddress):
+        raise HTTPException(status_code=400, detail="Invalid composite address.")
+    if req.recipientAddress and not is_valid_address(req.recipientAddress):
+        raise HTTPException(status_code=400, detail="Invalid recipient address.")
+    if req.senderAddress and not is_valid_address(req.senderAddress):
+        raise HTTPException(status_code=400, detail="Invalid sender address.")
     try:
         return await asyncio.to_thread(
             engine.build_zap_in_tx,
@@ -164,6 +172,7 @@ async def post_tx_zap_in(req: ZapInTxRequest) -> dict[str, Any]:
             recipient_address=req.recipientAddress,
             hype_amount=req.hypeAmount,
             slippage_bps=req.slippageBps,
+            sender_address=req.senderAddress,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
