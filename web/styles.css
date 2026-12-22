@@ -2129,15 +2129,17 @@ a:focus-visible {
 
 .tx-leg-main {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 10px;
 }
 
 .tx-leg-left {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -2166,10 +2168,11 @@ a:focus-visible {
 
 .tx-leg-cap {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  margin-left: auto;
 }
 
 .tx-leg-bar {

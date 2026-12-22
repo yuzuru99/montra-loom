@@ -113,19 +113,56 @@ def run_all() -> None:
         f"gas={tx_prev['estimatedGas']} -> Montra limit {tx_prev['gasLimitDec']}"
     )
 
-    # 7. Verify Live Pre-Sign Simulation catches COMPUTE 25 HYPE revert at 1.5% and passes at 5%
+    # 7. Verify Live Pre-Sign Simulation catches COMPUTE 25 HYPE Slipped & COMPUTE 200 HYPE PartialFill
     tx_rev = eng.build_zap_in_tx(compute_addr, None, hype_amount=25.0, slippage_bps=150)
-    assert tx_rev["simulation"]["routeOk"] is False, "COMPUTE 25 HYPE @ 1.5% should catch SpendExceeded revert"
+    assert tx_rev["simulation"]["routeOk"] is False, "COMPUTE 25 HYPE @ 1.5% should catch Slipped revert"
     assert tx_rev["signable"] is False
-    assert "SpendExceeded" in (tx_rev["simulation"].get("decodedError") or "") or "slippage" in (tx_rev["simulation"].get("message") or "").lower()
+    assert (tx_rev["simulation"].get("decodedError") or {}).get("code") == "Slipped", f"Expected Slipped, got {tx_rev['simulation']}"
     tx_ok25 = eng.build_zap_in_tx(compute_addr, None, hype_amount=25.0, slippage_bps=500)
     assert tx_ok25["simulation"]["routeOk"] is True, f"COMPUTE 25 HYPE @ 5% should simulate cleanly: {tx_ok25['simulation']}"
+    assert tx_ok25["builtAt"] > 0 and tx_ok25["deadline"] - tx_ok25["builtAt"] == 600
+
+    tx_pf = eng.build_zap_in_tx(compute_addr, None, hype_amount=200.0, slippage_bps=500)
+    assert tx_pf["simulation"]["routeOk"] is False, "COMPUTE 200 HYPE should catch PartialFill"
+    pf_err = tx_pf["simulation"].get("decodedError") or {}
+    assert pf_err.get("code") == "PartialFill" and pf_err.get("insufficientLiquidity") is True, f"Expected PartialFill, got {pf_err}"
     print(
-        f"[PASS] Pre-sign simulation: COMPUTE 25 HYPE @ 1.5% caught revert ({tx_rev['simulation']['decodedError']}); "
-        f"@ 5% passed (sim={tx_ok25['simulatedCostHype']:.4f} HYPE)"
+        f"[PASS] Pre-sign decoders: COMPUTE 25 HYPE -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); "
+        f"200 HYPE -> PartialFill ({pf_err.get('legSymbol')}); 25 HYPE @ 5% passed (sim={tx_ok25['simulatedCostHype']:.4f} HYPE)"
     )
 
-    # 8. Verify Official Contract Calldata Builders (Harvest, Redeem with harvest-first warning, Real-recipient ZapIn)
+    # 8. Verify Failed Registry (0x0 Zap) is NEVER cached and ALWAYS rejected before signing/simulating
+    from backend.rpc_engine import ZERO_ADDRESS
+    sim_zero = eng.rpc.simulate_tx(ZERO_ADDRESS, "0x12345678", value_wei=10**18)
+    assert sim_zero["ok"] is False and sim_zero["routeOk"] is False, "simulate_tx(0x0) MUST fail!"
+    orig_get_reg = eng.rpc.get_verified_registry
+    try:
+        eng.rpc.get_verified_registry = lambda force=False: {
+            **reg,
+            "compositeZap": ZERO_ADDRESS,
+            "verifiedOnChain": False,
+        }
+        try:
+            eng.build_zap_in_tx(BEDROCK, CREATOR_WALLET, hype_amount=1.0, slippage_bps=150)
+            raise AssertionError("build_zap_in_tx MUST reject unverified/0x0 Registry!")
+        except ValueError as exc:
+            assert "Registry" in str(exc)
+    finally:
+        eng.rpc.get_verified_registry = orig_get_reg
+    # Verify failed registry batch isn't cached
+    orig_batch = eng.rpc.batch
+    eng.rpc._registry_cache = None
+    try:
+        eng.rpc.batch = lambda reqs: [{"result": "0x1"}, {"result": "0x1"}, {"result": "0x"}]
+        bad_reg = eng.rpc.get_verified_registry(force=True)
+        assert bad_reg["verifiedOnChain"] is False
+        assert eng.rpc._registry_cache is None, "Failed Registry response MUST NOT be cached!"
+    finally:
+        eng.rpc.batch = orig_batch
+    eng.rpc.get_verified_registry(force=True)
+    print("[PASS] Registry 0x0 guard: unverified Registry rejected, simulate_tx(0x0) blocked, failed lookup never cached")
+
+    # 9. Verify Official Contract Calldata Builders (Harvest, Redeem with honest atomic harvest check, Real-recipient ZapIn)
     tx_h = eng.build_harvest_tx(BEDROCK, sender_address=CREATOR_WALLET)
     assert tx_h["data"].startswith("0x" + SEL_HARVEST.hex())
     assert tx_h["simulation"]["routeOk"] is True
@@ -136,9 +173,9 @@ def run_all() -> None:
     assert tx_r["data"].startswith("0x" + SEL_REDEEM.hex())
     assert tx_r["simulation"]["ok"] is True
     assert tx_r["gasLimit"] is not None
-    assert tx_r["hasUnharvestedRewards"] is True
-    assert any("Harvest before redeeming" in w_msg for w_msg in tx_r["warnings"])
-    print(f"[PASS] Official Composite.redeem(25%) simulated ({len(tx_r['expectedOutputs'])} legs, harvest-first warning active)")
+    assert tx_r["hasUnharvestedRewards"] is False, "BEDROCK has 0 live harvest delta -> must NOT show false harvest warning!"
+    assert not any("Harvest before redeeming" in w_msg for w_msg in tx_r["warnings"])
+    print(f"[PASS] Official Composite.redeem(25%) simulated ({len(tx_r['expectedOutputs'])} legs, atomic harvest check honest: no false warning)")
 
     tx_z = eng.build_zap_in_tx(BEDROCK, CREATOR_WALLET, hype_amount=1.0, slippage_bps=200)
     assert tx_z["data"].startswith("0x" + SEL_ZAP_IN.hex())
@@ -147,7 +184,7 @@ def run_all() -> None:
     assert tx_z["gasLimit"] is not None
     print(f"[PASS] Official CompositeZapV3.zapIn bound to recipient ({(len(tx_z['data']) - 2)//2} bytes, sim={tx_z['simulatedCostHype']:.4f} HYPE)")
 
-    # 9. Verify Market Flow Feed, house lookalike detection, and canonical /c/ Montra URLs
+    # 10. Verify Market Flow Feed, house lookalike detection, and canonical /c/ Montra URLs
     assert ov["flagships"][0]["montraUrl"].startswith("https://composites.montramarkets.xyz/c/")
     assert w["positions"][0]["montraUrl"].startswith("https://composites.montramarkets.xyz/c/")
     fl = eng.get_flow_feed(60)
@@ -161,7 +198,7 @@ def run_all() -> None:
     print(
         f"[PASS] Market Flow Feed: {fl['counts']['total']} events, {len(fl['lookalikeComposites'])} house lookalikes flagged"
     )
-    print("\nALL MONTRA LOOM v8 LIVE VERIFICATION TESTS PASSED.")
+    print("\nALL MONTRA LOOM v9 LIVE VERIFICATION TESTS PASSED.")
 
 
 if __name__ == "__main__":

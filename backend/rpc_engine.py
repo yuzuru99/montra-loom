@@ -377,7 +377,7 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
             "message": msg,
         }
 
-    # 2. CompositeZapV3 SpendExceeded(uint256 legIndex, uint256 spent, uint256 maxSpend) -> 0x26c4c2fa
+    # 2. CompositeZapV3 Slipped(uint256 legIndex, uint256 spent, uint256 maxSpend) -> 0x26c4c2fa
     if data_hex.startswith("0x26c4c2fa") and len(data_hex) >= 10 + 192:
         raw = bytes.fromhex(data_hex[10:])
         leg_idx = int.from_bytes(raw[0:32], "big")
@@ -388,20 +388,50 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
         max_hype = max_wei / 1e18
         over_pct = ((spent_wei - max_wei) / max_wei * 100.0) if max_wei > 0 else 0.0
         return {
-            "code": "SpendExceeded",
+            "code": "Slipped",
             "insufficientFunds": False,
+            "insufficientLiquidity": False,
             "legIndex": leg_idx,
             "legSymbol": leg_sym,
             "spentHype": round(spent_hype, 4),
             "maxSpendHype": round(max_hype, 4),
             "overagePct": round(over_pct, 2),
             "message": (
-                f"Slippage cap exceeded on {leg_sym}: live pool route needs {spent_hype:.4f} HYPE "
+                f"Slippage cap exceeded on {leg_sym} (Slipped): live pool route needs {spent_hype:.4f} HYPE "
                 f"vs {max_hype:.4f} HYPE max cap (+{over_pct:.2f}%). Increase slippage or lower allocation size."
             ),
         }
 
-    # 3. Standard Solidity Error(string) -> 0x08c379a0
+    # 3. CompositeZapV3 PartialFill(uint256 legIndex) -> 0xbd4c547b
+    if data_hex.startswith("0xbd4c547b"):
+        leg_idx = None
+        leg_sym = "an underlying pool"
+        if len(data_hex) >= 10 + 64:
+            raw = bytes.fromhex(data_hex[10 : 10 + 64])
+            leg_idx = int.from_bytes(raw[0:32], "big")
+            leg_sym = leg_symbols[leg_idx] if (leg_symbols and 0 <= leg_idx < len(leg_symbols)) else f"leg #{leg_idx}"
+        return {
+            "code": "PartialFill",
+            "insufficientFunds": False,
+            "insufficientLiquidity": True,
+            "legIndex": leg_idx,
+            "legSymbol": leg_sym,
+            "message": (
+                f"Insufficient pool liquidity on {leg_sym} (PartialFill): Uniswap v4 pools cannot fill this size in one zap. "
+                "Lower your allocation size or split into smaller tranches."
+            ),
+        }
+
+    # 4. Expired() -> 0x203d82d8 / DeadlineExpired() -> 0x1ab7da6b
+    if data_hex.startswith("0x203d82d8") or data_hex.startswith("0x1ab7da6b"):
+        return {
+            "code": "Expired",
+            "insufficientFunds": False,
+            "insufficientLiquidity": False,
+            "message": "Transaction deadline expired. Refresh quote to build a fresh transaction before signing.",
+        }
+
+    # 5. Standard Solidity Error(string) -> 0x08c379a0
     if data_hex.startswith("0x08c379a0") and len(data_hex) >= 10 + 128:
         try:
             raw = bytes.fromhex(data_hex[10:])
@@ -411,6 +441,7 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
             return {
                 "code": "RevertString",
                 "insufficientFunds": False,
+                "insufficientLiquidity": False,
                 "message": f"Contract reverted: {reason}",
             }
         except Exception:
@@ -419,6 +450,7 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
     return {
         "code": "ExecutionReverted",
         "insufficientFunds": False,
+        "insufficientLiquidity": False,
         "data": data_hex or None,
         "message": f"Simulation reverted: {raw_msg}" + (f" ({data_hex[:10]})" if data_hex.startswith("0x") else ""),
     }
@@ -473,7 +505,30 @@ class ElysiumRPC:
         require_sender_for_route: bool = False,
     ) -> dict[str, Any]:
         """Simulate transaction via live eth_call + eth_estimateGas and compute Montra 1.5x + 150k gas."""
-        base_call: dict[str, Any] = {"to": normalize_address(to), "data": data}
+        norm_to = normalize_address(to)
+        if norm_to in BURN_SENTINEL_ADDRESSES:
+            err_obj = {
+                "code": "InvalidTarget",
+                "insufficientFunds": False,
+                "insufficientLiquidity": False,
+                "message": "Refusing to simulate or execute against a zero or burn contract address.",
+            }
+            return {
+                "ok": False,
+                "routeOk": False,
+                "senderOk": False,
+                "senderChecked": bool(sender),
+                "insufficientFunds": False,
+                "estimatedGas": None,
+                "gasLimit": None,
+                "gasLimitDec": None,
+                "spentPerLegWei": None,
+                "spentTotalHype": None,
+                "decodedError": err_obj,
+                "message": err_obj["message"],
+            }
+
+        base_call: dict[str, Any] = {"to": norm_to, "data": data}
         if value_wei > 0:
             base_call["value"] = hex(value_wei)
 
@@ -603,6 +658,11 @@ class ElysiumRPC:
         zap = _extract_addr(1)
         pool_manager = _extract_addr(2)
 
+        verified_ok = (
+            factory.lower() not in BURN_SENTINEL_ADDRESSES
+            and zap.lower() not in BURN_SENTINEL_ADDRESSES
+            and pool_manager.lower() not in BURN_SENTINEL_ADDRESSES
+        )
         verified = {
             "chainId": ELYSIUM_CHAIN_ID,
             "chainName": "Elysium Mainnet",
@@ -616,15 +676,13 @@ class ElysiumRPC:
             "compositeZap": zap,
             "poolManager": pool_manager,
             "whype": WHYPE_ADDRESS,
-            "verifiedOnChain": (
-                factory.lower() != ZERO_ADDRESS
-                and zap.lower() != ZERO_ADDRESS
-                and pool_manager.lower() != ZERO_ADDRESS
-            ),
+            "verifiedOnChain": verified_ok,
             "checkedAt": int(time.time()),
         }
-        with self._lock:
-            self._registry_cache = (now + 30.0, verified)
+        # NEVER cache failed Registry resolutions!
+        if verified_ok:
+            with self._lock:
+                self._registry_cache = (now + 30.0, verified)
         return verified
 
     def scan_wallet_composites(self, wallet: str, composite_addresses: list[str]) -> dict[str, Any]:
@@ -703,10 +761,56 @@ class ElysiumRPC:
             "revertingBits": reverting,
         }
 
+    def check_unharvested_rewards(
+        self,
+        composite: str,
+        shares_wei: int,
+        claim_mask: int,
+        safe_mask: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically compare previewRedeem(shares) BEFORE vs AFTER harvest(safeMask) in one Multicall3 eth_call."""
+        norm = normalize_address(composite)
+        if claim_mask <= 0 or shares_wei <= 0:
+            return {"hasClaimableRewards": False, "safeMask": 0, "beforeWei": [], "afterWei": [], "deltasWei": []}
+
+        if safe_mask is None:
+            safe_mask = self.check_harvest_bits(norm, claim_mask)["safeMask"]
+        if safe_mask <= 0:
+            return {"hasClaimableRewards": False, "safeMask": 0, "beforeWei": [], "afterWei": [], "deltasWei": []}
+
+        try:
+            mc = self.aggregate3([
+                (norm, True, encode_preview_redeem(shares_wei)),
+                (norm, True, SEL_HARVEST + enc_uint256(safe_mask)),
+                (norm, True, encode_preview_redeem(shares_wei)),
+            ])
+        except ElysiumRPCError:
+            return {"hasClaimableRewards": False, "safeMask": safe_mask, "beforeWei": [], "afterWei": [], "deltasWei": []}
+
+        if len(mc) < 3 or not (mc[0][0] and mc[1][0] and mc[2][0]):
+            return {"hasClaimableRewards": False, "safeMask": safe_mask, "beforeWei": [], "afterWei": [], "deltasWei": []}
+
+        before = decode_uint256_array(mc[0][1])
+        after = decode_uint256_array(mc[2][1])
+        if not before or len(before) != len(after):
+            return {"hasClaimableRewards": False, "safeMask": safe_mask, "beforeWei": before, "afterWei": after, "deltasWei": []}
+
+        deltas = [max(0, a - b) for a, b in zip(after, before)]
+        return {
+            "hasClaimableRewards": any(d > 0 for d in deltas),
+            "safeMask": safe_mask,
+            "beforeWei": before,
+            "afterWei": after,
+            "deltasWei": deltas,
+        }
+
     def verify_is_composite(self, factory: str, composite: str) -> bool:
+        norm_factory = normalize_address(factory)
+        if norm_factory in BURN_SENTINEL_ADDRESSES:
+            return False
         res = self.call(
             "eth_call",
-            [{"to": normalize_address(factory), "data": "0x" + encode_is_composite(composite).hex()}, "latest"],
+            [{"to": norm_factory, "data": "0x" + encode_is_composite(composite).hex()}, "latest"],
         )
         raw = bytes.fromhex(res[2:] if res and res.startswith("0x") else "")
         return bool(len(raw) >= 32 and int.from_bytes(raw[:32], "big") != 0)

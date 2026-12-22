@@ -44,6 +44,7 @@
     pendingTx: null,
     drawerContext: null,
     drawerRequestId: 0,
+    mixPlanRequestId: 0,
     txSubmitting: false,
     txQueue: [],
     txQueueIdx: 0,
@@ -478,7 +479,7 @@
       if ($("blockDisplay")) $("blockDisplay").textContent = `#${Number(ov.registry.blockNumber).toLocaleString("en-US")}`;
       if ($("chainDot")) $("chainDot").classList.toggle("is-warn", !ov.registry.verifiedOnChain);
       if ($("footerRegistryProof")) {
-        $("footerRegistryProof").textContent = `Registry ${shortAddr(ov.registry.registry)} · ${ov.ecosystem.totalComposites} Composites · Zero Intermediary Risk`;
+        $("footerRegistryProof").textContent = `Registry ${shortAddr(ov.registry.registry)} · ${ov.ecosystem.totalComposites} Composites · No custom contracts`;
       }
 
       const mh = ov.marketHours;
@@ -489,21 +490,27 @@
       }
       if ($("metricMarketTime")) $("metricMarketTime").textContent = mh.nyTime;
 
-      renderPairwiseCompactChips(ov.pairwiseOverlap || []);
+      const curActiveSyms = state.plan
+        ? new Set((state.plan.allocations || []).filter((a) => a.allocationHype > 0).map((a) => a.symbol))
+        : null;
+      renderPairwiseCompactChips(ov.pairwiseOverlap || [], curActiveSyms);
       renderPublicWalletChips(ov.publicWallets || []);
     } catch (err) {
       toast(`Could not load Elysium overview: ${err.message}`, "err");
     }
   }
 
-  function renderPairwiseCompactChips(pairs) {
+  function renderPairwiseCompactChips(pairs, activeSymbols = null) {
     const el = $("pairwiseCompactChips");
     if (!el) return;
-    if (!pairs.length) {
-      el.innerHTML = `<span class="tag tag-safe">No shared legs</span>`;
+    const relevant = activeSymbols
+      ? (pairs || []).filter((p) => Array.isArray(p.pair) && activeSymbols.has(p.pair[0]) && activeSymbols.has(p.pair[1]))
+      : pairs || [];
+    if (!relevant.length) {
+      el.innerHTML = `<span class="tag tag-safe">None in active split (0% overlap)</span>`;
       return;
     }
-    el.innerHTML = pairs
+    el.innerHTML = relevant
       .flatMap((p) =>
         (p.sharedTokens || []).map(
           (t) => `<span class="tag tag-overlap" title="${escHtml(p.pair[0])} (${t.weightInA.toFixed(0)}%) &amp; ${escHtml(p.pair[1])} (${t.weightInB.toFixed(0)}%)">${escHtml(t.symbol)}: ${escHtml(p.pair[0])} + ${escHtml(p.pair[1])}</span>`
@@ -936,6 +943,7 @@
   }
 
   async function loadMixPlan() {
+    const reqId = ++state.mixPlanRequestId;
     const localPlan = computePlanLocally();
     if (localPlan) {
       state.plan = localPlan;
@@ -953,10 +961,15 @@
         walletAddress: useWallet,
         slippageBps: state.slippageBps,
       });
+      // Discard out-of-order stale /api/plan responses (e.g. rapid 25 -> 1 HYPE click)
+      if (reqId !== state.mixPlanRequestId) return state.plan;
       state.plan = plan;
       renderMixPlan(plan);
+      return plan;
     } catch (err) {
+      if (reqId !== state.mixPlanRequestId) return state.plan;
       if (!localPlan) toast(`Mix Planner error: ${err.message}`, "err");
+      return state.plan;
     }
   }
 
@@ -1003,6 +1016,14 @@
         : `${fmtNum(plan.budgetHype, 2)} HYPE woven across ${activeCount} flagship${activeCount === 1 ? "" : "s"}`;
       renderLoomSVG($("mixLoomStage"), leftBaskets, exp.underlying, captionLeft, "Coral = overlapping leg", "#allocCardsList .alloc-card");
       renderMobileLoomList($("mixLoomMobileList"), exp.underlying);
+    }
+
+    // Only highlight Shared Stock Pairs where BOTH baskets are active in the displayed view!
+    if (state.overview && state.overview.pairwiseOverlap) {
+      const activeSyms = showCombined
+        ? new Set((comb.baskets || []).filter((b) => Number(b.weightPct || 0) > 0.05).map((b) => b.symbol))
+        : new Set((plan.allocations || []).filter((a) => Number(a.allocationHype || 0) > 0).map((a) => a.symbol));
+      renderPairwiseCompactChips(state.overview.pairwiseOverlap, activeSyms);
     }
   }
 
@@ -1134,13 +1155,14 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         triggerImpactSheen(btn);
-        openSingleZapInDrawer(btn.dataset.addr, btn.dataset.sym, Number(btn.dataset.hype));
+        openSingleZapInDrawer(btn.dataset.addr, btn.dataset.sym, Number(btn.dataset.hype), null, true);
       });
     });
 
     cardsEl.querySelectorAll(".inline-custom-range").forEach((slider) => {
       slider.addEventListener("input", () => {
         state.customWeights[slider.dataset.sym] = Number(slider.value);
+        state.mixPlanRequestId += 1;
         const local = computePlanLocally();
         if (local) {
           state.plan = local;
@@ -1494,10 +1516,10 @@
   // REAL EIP-1193 WALLET CONNECTION (ELYSIUM 99901)
   // =========================================================================
   async function syncConnectedWalletData(addr, updateXrayView = false) {
-    if (!addr) return;
+    if (!addr) return null;
     try {
       const data = await apiGet(`/api/wallet/${addr}`);
-      if (!state.connectedWallet || state.connectedWallet.toLowerCase() !== addr.toLowerCase()) return;
+      if (!state.connectedWallet || state.connectedWallet.toLowerCase() !== addr.toLowerCase()) return null;
       state.ownWalletData = data;
       if (data.positionCount > 0 && state.rebalanceSource !== "inspected") {
         state.rebalanceSource = "own";
@@ -1515,10 +1537,11 @@
       }
       updateWalletRebalanceRibbon();
       if (state.includeExistingInPlan && state.rebalanceSource === "own" && data.positionCount > 0) {
-        loadMixPlan();
+        await loadMixPlan();
       }
+      return data;
     } catch {
-      // Non-blocking background sync
+      return null;
     }
   }
 
@@ -1535,8 +1558,8 @@
         renderWalletXray(state.inspectedWalletData, false);
       }
       updateWalletRebalanceRibbon();
-      loadMixPlan();
-      if (!skipAutoRebuild && isDrawerOpen()) rebuildOpenDrawerForActiveAccount();
+      await loadMixPlan();
+      if (!skipAutoRebuild && isDrawerOpen()) await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
       return;
     }
 
@@ -1556,13 +1579,13 @@
       updateConnectButtons();
       toast(`Connected ${shortAddr(state.connectedWallet)} on Elysium.`, "ok");
 
-      // If Checkout Modal is open when user connects from header, immediately rebuild with their real address!
-      if (!skipAutoRebuild && isDrawerOpen()) {
-        await rebuildOpenDrawerForActiveAccount();
-      }
-      // Scan connected wallet without clobbering an open foreign read-only X-Ray unless on X-Ray tab with nothing inspected
+      // Scan connected wallet & await updated wallet-aware Mix Plan FIRST so open modals/queues use the NEW rebalanced split!
       const shouldShowInXray = state.activeTab === "xray" || !state.inspectedAddress;
       await syncConnectedWalletData(state.connectedWallet, shouldShowInXray);
+
+      if (!skipAutoRebuild && isDrawerOpen()) {
+        await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
+      }
     } catch (err) {
       toast(err.message || "Wallet connection canceled.", "err");
     }
@@ -1628,14 +1651,41 @@
     state.txQueueDone = new Set();
   }
 
-  async function rebuildOpenDrawerForActiveAccount() {
+  async function rebuildOpenDrawerForActiveAccount(options = {}) {
+    const { syncFromPlan = false } = options;
     if (!isDrawerOpen() || !state.drawerContext) return;
     const ctx = state.drawerContext;
     if (ctx.action === "zapIn") {
       if (state.txQueue.length > 0) {
+        if (syncFromPlan && state.plan && Array.isArray(state.plan.allocations)) {
+          const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) > 0);
+          if (updatedSteps.length) {
+            state.txQueue = updatedSteps;
+            state.txQueueIdx = 0;
+            state.txQueueDone = new Set();
+          }
+        }
         await loadCurrentQueueStep(ctx.slippageBps);
       } else {
-        await openSingleZapInDrawer(ctx.compositeAddr, ctx.symbol, ctx.hypeAmount, ctx.slippageBps);
+        let nextHype = ctx.hypeAmount;
+        if (syncFromPlan && ctx.fromPlan && state.plan && Array.isArray(state.plan.allocations)) {
+          const match = state.plan.allocations.find((a) => a.symbol === ctx.symbol);
+          if (match && Number(match.allocationHype || 0) >= 0.01) {
+            nextHype = Number(match.allocationHype);
+          } else if (match && Number(match.allocationHype || 0) <= 0) {
+            // Rebalanced plan dropped this composite to 0% because the wallet already holds it
+            const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) > 0);
+            if (updatedSteps.length) {
+              state.txQueue = updatedSteps;
+              state.txQueueIdx = 0;
+              state.txQueueDone = new Set();
+              toast(`Your wallet already holds ${ctx.symbol} — switched checkout to your rebalanced split.`, "info");
+              await loadCurrentQueueStep(ctx.slippageBps);
+              return;
+            }
+          }
+        }
+        await openSingleZapInDrawer(ctx.compositeAddr, ctx.symbol, nextHype, ctx.slippageBps, Boolean(ctx.fromPlan));
       }
     } else if (ctx.action === "harvest") {
       await openHarvestDrawer(ctx.compositeAddr, ctx.symbol);
@@ -1709,18 +1759,18 @@
     if (!step) return;
     openDrawerShell(`GUIDED ZAP · STEP ${state.txQueueIdx + 1} OF ${state.txQueue.length}`, `Zap into ${step.symbol}`, true);
     renderQueueStepper();
-    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps);
+    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps, true);
   }
 
-  async function openSingleZapInDrawer(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null) {
+  async function openSingleZapInDrawer(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false) {
     state.txQueue = [];
     state.txQueueIdx = 0;
     state.txQueueDone = new Set();
     openDrawerShell("OFFICIAL MONTRA COMPOSITEZAPV3", `Zap into ${symbol}`, false);
-    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps);
+    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps, fromPlan);
   }
 
-  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null) {
+  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false) {
     const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps);
     state.drawerContext = {
       action: "zapIn",
@@ -1728,6 +1778,7 @@
       symbol,
       hypeAmount: Number(hypeAmount),
       slippageBps: usedSlippage,
+      fromPlan: Boolean(fromPlan),
     };
 
     const reqId = ++state.drawerRequestId;
@@ -1774,6 +1825,8 @@
     const isConnected = Boolean(state.connectedWallet);
     const hypeUsd = (state.overview && state.overview.hypeUsd) || (state.plan && state.plan.hypeUsd) || 0;
     const sim = tx.simulation || {};
+    const decErr = sim.decodedError || {};
+    const isLiquidityCap = Boolean(decErr.insufficientLiquidity || decErr.code === "PartialFill");
     const calldataBytes = Number(tx.calldataBytes || (tx.data ? Math.max(0, (String(tx.data).length - 2) / 2) : 0));
     const estGasTxt = tx.estimatedGas ? Number(tx.estimatedGas).toLocaleString("en-US") : "—";
     const limitGasTxt = tx.gasLimitDec ? Number(tx.gasLimitDec).toLocaleString("en-US") : "—";
@@ -1782,17 +1835,18 @@
     let simBannerHtml = "";
     if (sim.routeOk === false) {
       const curSlip = Number(tx.slippageBps || state.slippageBps || 150);
-      const retryOpts = tx.action === "zapIn" ? [250, 500].filter((b) => b > curSlip) : [];
+      // Do NOT offer slippage retries on PartialFill (pool liquidity exhaustion cannot be fixed by slippage)
+      const retryOpts = tx.action === "zapIn" && !isLiquidityCap ? [250, 500].filter((b) => b > curSlip) : [];
       const retryBtns = retryOpts
         .map((bps) => `<button type="button" class="tx-mini-btn retry-slip-btn" data-bps="${bps}">Retry at ${(bps / 100).toFixed(1)}%</button>`)
         .join("");
       simBannerHtml = `
         <div class="tx-sim-banner is-err" role="alert">
           <div class="tx-sim-head">
-            <span class="tx-sim-title">✗ Simulation reverted on Elysium</span>
+            <span class="tx-sim-title">✗ ${isLiquidityCap ? "Insufficient pool liquidity (PartialFill)" : "Simulation reverted on Elysium"}</span>
             <span class="mono-sm">Signing blocked</span>
           </div>
-          <div class="tx-sim-msg">${escHtml(sim.message || "On-chain eth_call reverted with current slippage.")}</div>
+          <div class="tx-sim-msg">${escHtml(sim.message || "On-chain eth_call reverted with current parameters.")}</div>
           ${retryBtns ? `<div class="tx-sim-actions">${retryBtns}</div>` : ""}
         </div>`;
     } else if (sim.insufficientFunds) {
@@ -1820,7 +1874,7 @@
             <span class="tx-sim-title">✓ Live Elysium simulation passed</span>
             <span class="mono-sm">Est. ${estGasTxt} · Limit ${limitGasTxt}</span>
           </div>
-          <div class="tx-sim-msg">Verified for ${shortAddr(tx.sender || state.connectedWallet)} with Montra 1.5× + 150k gas headroom.</div>
+          <div class="tx-sim-msg">Verified for ${shortAddr(tx.sender || state.connectedWallet)} · re-simulated again right before signing.</div>
         </div>`;
     }
 
@@ -1969,7 +2023,7 @@
         </div>`;
     }
 
-    // 3. Contextual alerts + Harvest-before-Redeem CTA
+    // 3. Contextual alerts + Harvest-before-Redeem CTA (only shown when atomic previewRedeem proves real rewards!)
     const contextualWarnings = (tx.warnings || []).filter((w) => !/^Unspent HYPE above actual leg/i.test(w));
     const warnHtml = contextualWarnings
       .map((w) => {
@@ -2048,7 +2102,7 @@
         });
         syncSliderThumb($("slipTray"), ".tray-thumb", ".tray-btn.is-active");
         if (state.txQueue.length > 0) loadCurrentQueueStep(bps);
-        else openSingleZapInDrawer(state.drawerContext.compositeAddr, state.drawerContext.symbol, state.drawerContext.hypeAmount, bps);
+        else openSingleZapInDrawer(state.drawerContext.compositeAddr, state.drawerContext.symbol, state.drawerContext.hypeAmount, bps, Boolean(state.drawerContext.fromPlan));
       });
     });
 
@@ -2094,14 +2148,21 @@
       confirmBtn.textContent = `Confirmed ✓${stepSuffix}`;
     } else if (!isConnected) {
       confirmBtn.disabled = sim.routeOk === false;
-      confirmBtn.textContent = sim.routeOk === false ? "Raise slippage to simulate" : `Connect wallet to ${verb.split(" ")[0]}${stepSuffix}`;
+      confirmBtn.textContent =
+        sim.routeOk === false
+          ? isLiquidityCap
+            ? "Lower size — insufficient liquidity"
+            : "Raise slippage to simulate"
+          : `Connect wallet to ${verb.split(" ")[0]}${stepSuffix}`;
     } else if (!tx.signable || !tx.data || sim.ok === false) {
       confirmBtn.disabled = true;
       confirmBtn.textContent = sim.insufficientFunds
         ? "Insufficient HYPE balance"
-        : sim.routeOk === false
-          ? "Simulation failed — raise slippage"
-          : "Simulation failed";
+        : isLiquidityCap
+          ? "Lower size — insufficient liquidity"
+          : sim.routeOk === false
+            ? "Simulation failed — raise slippage"
+            : "Simulation failed";
     } else {
       confirmBtn.disabled = false;
       confirmBtn.textContent = `Confirm & ${verb}${stepSuffix}`;
@@ -2162,6 +2223,38 @@
     }
   }
 
+  async function preSignLiveSimulate(tx, liveAcc) {
+    // Live just-in-time eth_call + eth_estimateGas right before signing (per Montra /docs/integrate)
+    const callObj = { from: liveAcc, to: tx.to, data: tx.data };
+    if (tx.value && tx.value !== "0x0") callObj.value = tx.value;
+
+    const r = await fetch(ELYSIUM_RPC_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 1, method: "eth_call", params: [callObj, "latest"] },
+        { jsonrpc: "2.0", id: 2, method: "eth_estimateGas", params: [callObj, "latest"] },
+      ]),
+    });
+    const batch = await r.json();
+    const byId = Object.fromEntries((Array.isArray(batch) ? batch : []).map((x) => [x.id, x]));
+    const callRes = byId[1] || {};
+    const gasRes = byId[2] || {};
+    if (callRes.error) {
+      return { ok: false, error: callRes.error };
+    }
+    let freshGasLimit = tx.gasLimit || null;
+    if (gasRes.result && typeof gasRes.result === "string") {
+      const est = parseInt(gasRes.result, 16);
+      if (Number.isFinite(est) && est > 0) {
+        const montraGas = Math.ceil(est * 1.5) + 150000;
+        const bestGas = Math.max(montraGas, Number(tx.gasLimitDec || 0));
+        freshGasLimit = "0x" + bestGas.toString(16);
+      }
+    }
+    return { ok: true, gasLimit: freshGasLimit };
+  }
+
   async function waitForTxReceipt(txHash, eth, timeoutMs = 90000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -2192,13 +2285,20 @@
 
   async function executePendingTx() {
     if (state.txSubmitting || !state.pendingTx) return;
+    const btn = $("confirmTxBtn");
 
-    // 1. If disconnected, connect wallet and rebuild recipient-bound calldata — NEVER send preview!
+    // 1. If disconnected, connect wallet, sync holdings + rebalanced plan, and rebuild queue/calldata — NEVER send preview!
     if (!state.connectedWallet) {
+      btn.disabled = true;
+      btn.textContent = "Connecting & syncing…";
+      $("txDrawerStatus").textContent = "Connecting wallet & syncing holdings…";
       await connectWallet({ skipAutoRebuild: true });
-      if (!state.connectedWallet) return;
-      await rebuildOpenDrawerForActiveAccount();
-      toast("Transaction rebuilt for your connected address. Review & click Confirm to sign.", "info");
+      if (!state.connectedWallet) {
+        if (state.pendingTx) renderDrawerPayload(state.pendingTx);
+        return;
+      }
+      await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
+      toast("Wallet synced & transaction rebuilt for your portfolio. Review & click Confirm to sign.", "info");
       return;
     }
 
@@ -2228,25 +2328,60 @@
     const recipientMismatch = tx.recipient && tx.recipient.toLowerCase() !== liveAcc.toLowerCase();
     const senderMismatch = tx.sender && tx.sender.toLowerCase() !== liveAcc.toLowerCase();
     const stateMismatch = state.connectedWallet.toLowerCase() !== liveAcc.toLowerCase();
+    const zeroTarget = !tx.to || /^0x0{39}[01]$/i.test(tx.to);
 
-    if (!tx.signable || !tx.data || recipientMismatch || senderMismatch || stateMismatch) {
+    if (zeroTarget || !tx.signable || !tx.data || recipientMismatch || senderMismatch || stateMismatch) {
       state.connectedWallet = liveAcc;
       updateConnectButtons();
-      await rebuildOpenDrawerForActiveAccount();
-      toast("Active account changed or payload needed refresh — rebuilt for your live wallet. Review & confirm again.", "info");
+      await syncConnectedWalletData(liveAcc, state.activeTab === "xray");
+      await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
+      toast("Active account or payload changed — rebuilt fresh transaction for your live wallet. Review & confirm again.", "info");
       return;
     }
 
-    const btn = $("confirmTxBtn");
+    // 3. Block stale/expired quotes (>2 min old or within 60s of on-chain deadline) before popping up wallet!
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nearDeadline = tx.deadline && nowSec >= Number(tx.deadline) - 60;
+    const quoteStale = tx.builtAt && nowSec - Number(tx.builtAt) >= 120;
+    if (nearDeadline || quoteStale) {
+      $("txDrawerStatus").textContent = "Quote expired — refreshing deadline & live simulation…";
+      await rebuildOpenDrawerForActiveAccount();
+      toast("Quote expired — refreshed with a new 10-minute deadline & live simulation. Review & confirm again.", "info");
+      return;
+    }
+
     state.txSubmitting = true;
     btn.disabled = true;
-    btn.textContent = "Awaiting signature…";
-    $("txDrawerStatus").textContent = "Checking Elysium Mainnet (99901)…";
+    btn.textContent = "Re-simulating live…";
+    $("txDrawerStatus").textContent = "Running just-in-time Elysium simulation before signing…";
     const stepIdxAtSubmit = state.txQueueIdx;
     const reqIdAtSubmit = state.drawerRequestId;
 
     try {
       await ensureElysiumNetwork(eth);
+
+      // 4. Just-in-time live eth_call + eth_estimateGas right before signing (Montra /docs/integrate)
+      let freshGasLimit = tx.gasLimit || null;
+      try {
+        const jitSim = await preSignLiveSimulate(tx, liveAcc);
+        if (!jitSim.ok) {
+          state.txSubmitting = false;
+          await rebuildOpenDrawerForActiveAccount();
+          toast("Pre-sign simulation reverted — pool state or deadline changed. Updated simulation shown.", "err");
+          return;
+        }
+        if (jitSim.gasLimit) freshGasLimit = jitSim.gasLimit;
+      } catch {
+        // If direct browser CORS/RPC call fails transiently, fall back to backend fresh rebuild if > 30s old
+        if (tx.builtAt && nowSec - Number(tx.builtAt) >= 30) {
+          state.txSubmitting = false;
+          await rebuildOpenDrawerForActiveAccount();
+          toast("Refreshed quote via live backend simulation. Review & confirm again.", "info");
+          return;
+        }
+      }
+
+      btn.textContent = "Awaiting signature…";
       $("txDrawerStatus").textContent = "Awaiting wallet signature…";
       const txParams = {
         from: liveAcc,
@@ -2254,7 +2389,7 @@
         data: tx.data,
         value: tx.value || "0x0",
       };
-      if (tx.gasLimit) txParams.gas = tx.gasLimit;
+      if (freshGasLimit) txParams.gas = freshGasLimit;
 
       const txHash = await eth.request({
         method: "eth_sendTransaction",
@@ -2346,6 +2481,7 @@
       const val = parseFloat(e.target.value);
       if (!Number.isFinite(val) || val < 0.01) return;
       state.budgetHype = val;
+      state.mixPlanRequestId += 1;
       document.querySelectorAll("#budgetTray [data-budget]").forEach((p) => {
         p.classList.toggle("is-active", Number(p.dataset.budget) === val);
       });
@@ -2361,6 +2497,7 @@
 
     document.querySelectorAll("#budgetTray [data-budget]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        clearTimeout(budgetTimer);
         const val = Number(btn.dataset.budget);
         state.budgetHype = val;
         $("budgetInput").value = String(val);
@@ -2372,6 +2509,7 @@
 
     document.querySelectorAll("#modeTray [data-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        clearTimeout(budgetTimer);
         state.mode = btn.dataset.mode;
         document.querySelectorAll("#modeTray [data-mode]").forEach((b) => b.classList.toggle("is-active", b === btn));
         syncSliderThumb($("modeTray"), ".tray-thumb", ".tray-btn.is-active");
@@ -2489,12 +2627,6 @@
         if (!nextAcc && state.rebalanceSource === "own") state.rebalanceSource = null;
         updateConnectButtons();
 
-        // Immediately rebuild open modal so Account B never signs calldata built for Account A!
-        if (isDrawerOpen()) {
-          await rebuildOpenDrawerForActiveAccount();
-          if (nextAcc) toast(`Switched to ${shortAddr(nextAcc)} — rebuilt checkout transaction.`, "info");
-        }
-
         if (nextAcc) {
           const shouldShowInXray = state.activeTab === "xray" || !state.inspectedAddress;
           await syncConnectedWalletData(nextAcc, shouldShowInXray);
@@ -2503,7 +2635,13 @@
             renderWalletXray(state.inspectedWalletData, false);
           }
           updateWalletRebalanceRibbon();
-          loadMixPlan();
+          await loadMixPlan();
+        }
+
+        // Rebuild open modal AFTER wallet holdings + plan finish syncing so queue & recipient match the new account!
+        if (isDrawerOpen()) {
+          await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
+          if (nextAcc) toast(`Switched to ${shortAddr(nextAcc)} — rebuilt checkout transaction & split.`, "info");
         }
       });
       window.ethereum.on("chainChanged", (hexId) => {

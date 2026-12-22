@@ -527,12 +527,17 @@ class LoomEngine:
             pos_rewards_usd = summary["rewardsInsideUsd"] * shares
             total_rewards_usd += pos_rewards_usd
 
-            # Check harvest safety on-chain if claimMask != 0
+            # Check harvest safety + whether harvest actually yields positive rewards right now
             claim_mask = int(chain_data.get("claimMask") or 0)
             harvest_check = (
                 self.rpc.check_harvest_bits(comp_addr, claim_mask)
                 if claim_mask > 0
                 else {"claimMask": 0, "safeMask": 0, "healthyBits": [], "revertingBits": []}
+            )
+            harvest_delta = (
+                self.rpc.check_unharvested_rewards(comp_addr, bal_wei, claim_mask, safe_mask=harvest_check["safeMask"])
+                if harvest_check["safeMask"] > 0
+                else {"hasClaimableRewards": False, "safeMask": 0, "deltasWei": []}
             )
 
             # Accumulate true underlying across all positions
@@ -595,7 +600,8 @@ class LoomEngine:
                 "rewardsUsd": round(pos_rewards_usd, 4),
                 "claimMask": claim_mask,
                 "safeHarvestMask": harvest_check["safeMask"],
-                "canHarvest": harvest_check["safeMask"] > 0,
+                "hasClaimableRewards": bool(harvest_delta["hasClaimableRewards"]),
+                "canHarvest": bool(harvest_check["safeMask"] > 0 and harvest_delta["hasClaimableRewards"]),
                 "hasEquityLegs": summary["hasEquityLegs"],
                 "flags": summary["flags"],
                 "legs": leg_breakdowns,
@@ -997,9 +1003,23 @@ class LoomEngine:
 
     # --- Official Verified Montra Transaction Calldata Builders (With Live Simulation & Montra Gas) ---
 
+    def _require_verified_registry(self) -> dict[str, Any]:
+        """Refuse to build or simulate any transaction if live Registry verification failed or returned 0x0."""
+        registry = self.rpc.get_verified_registry()
+        if (
+            not registry.get("verifiedOnChain")
+            or normalize_address(registry.get("compositeFactory") or "") in BURN_SENTINEL_ADDRESSES
+            or normalize_address(registry.get("compositeZap") or "") in BURN_SENTINEL_ADDRESSES
+        ):
+            raise ValueError(
+                "Montra Registry on-chain verification failed (official contract addresses unavailable). "
+                "Refusing to build transaction."
+            )
+        return registry
+
     def build_harvest_tx(self, composite_address: str, sender_address: str | None = None) -> dict[str, Any]:
         """Build verified Composite.harvest(safeMask) calldata with per-bit revert protection & live simulation."""
-        registry = self.rpc.get_verified_registry()
+        registry = self._require_verified_registry()
         norm = normalize_address(composite_address)
         if not self.rpc.verify_is_composite(registry["compositeFactory"], norm):
             raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
@@ -1025,6 +1045,7 @@ class LoomEngine:
         return {
             "action": "harvest",
             "signable": bool(norm_sender and sim["ok"]),
+            "builtAt": int(time.time()),
             "chainId": registry["chainId"],
             "to": checksum_address(norm),
             "recipient": checksum_address(norm_sender) if norm_sender else None,
@@ -1059,8 +1080,8 @@ class LoomEngine:
         shares_pct: float = 100.0,
         slippage_bps: int = 100,
     ) -> dict[str, Any]:
-        """Build verified Composite.redeem(shares, to, 0, minOut) calldata with live sender simulation & harvest reminder."""
-        registry = self.rpc.get_verified_registry()
+        """Build verified Composite.redeem(shares, to, 0, minOut) calldata with live sender simulation & atomic harvest check."""
+        registry = self._require_verified_registry()
         norm_comp = normalize_address(composite_address)
         norm_wallet = normalize_address(wallet_address)
         if norm_wallet in BURN_SENTINEL_ADDRESSES:
@@ -1118,18 +1139,18 @@ class LoomEngine:
             require_sender_for_route=True,
         )
 
-        # Check unharvested rewards inside — per Montra docs, unharvested rewards go to remaining holders on redeem!
+        # Atomically compare previewRedeem BEFORE vs AFTER harvest(safeMask) so we NEVER show false harvest warnings!
         rewards_inside = detail.get("rewardsInside") or []
         rewards_usd = round(sum(_safe_float(r.get("usd")) for r in rewards_inside), 4)
         claim_mask = int(detail.get("claimMask") or 0)
-        can_harvest_first = claim_mask > 0
-        has_unharvested = bool(can_harvest_first or rewards_usd > 0)
+        harvest_delta = self.rpc.check_unharvested_rewards(norm_comp, shares_wei, claim_mask)
+        has_unharvested = bool(harvest_delta["hasClaimableRewards"])
+        can_harvest_first = bool(has_unharvested and harvest_delta["safeMask"] > 0)
 
         warnings: list[str] = []
         if has_unharvested:
-            rew_txt = f" (~${rewards_usd:.4f} accrued)" if rewards_usd > 0 else ""
             warnings.append(
-                f"Harvest before redeeming: {detail.get('symbol')} has claimable rewards{rew_txt}. "
+                f"Harvest before redeeming: {detail.get('symbol')} has live claimable rewards that increase your previewRedeem output. "
                 "Any unharvested rewards when you redeem go to remaining holders."
             )
         warnings.append("Redeeming sends WHYPE (wrapped HYPE) and underlying ERC-20 tokens directly to your wallet.")
@@ -1137,6 +1158,7 @@ class LoomEngine:
         return {
             "action": "redeem",
             "signable": bool(sim["ok"]),
+            "builtAt": int(time.time()),
             "chainId": registry["chainId"],
             "to": checksum_address(norm_comp),
             "recipient": checksum_address(norm_wallet),
@@ -1174,7 +1196,7 @@ class LoomEngine:
         sender_address: str | None = None,
     ) -> dict[str, Any]:
         """Build & live-simulate verified CompositeZapV3.zapIn(Buy). Preview mode never returns signable calldata."""
-        registry = self.rpc.get_verified_registry()
+        registry = self._require_verified_registry()
         norm_comp = normalize_address(composite_address)
         if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
             raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
@@ -1256,7 +1278,8 @@ class LoomEngine:
             })
 
         total_value_wei = sum(max_spend)
-        deadline = int(time.time()) + 600  # 10 minutes
+        now_ts = int(time.time())
+        deadline = now_ts + 600  # 10 minutes
         calldata = encode_zap_in(
             composite=norm_comp,
             shares_wei=shares_wei,
@@ -1299,6 +1322,7 @@ class LoomEngine:
             "action": "zapIn",
             "previewOnly": is_preview,
             "signable": bool((not is_preview) and sim["ok"]),
+            "builtAt": now_ts,
             "chainId": registry["chainId"],
             "to": registry["compositeZap"],
             "recipient": None if is_preview else checksum_address(norm_to),

@@ -1,10 +1,10 @@
 # Montra Loom
 
-**Multi-Composite Look-Through Portfolio X-Ray, Anti-Overlap HYPE Mix Planner & Direct Official-Contract Execution on Elysium Mainnet (`Chain ID 99901`).**
+**Multi-Composite Look-Through Portfolio X-Ray, True Anti-Overlap HYPE Mix Planner & Live-Simulated Official-Contract Execution on Elysium Mainnet (`Chain ID 99901`).**
 
 Live App: **https://montra-loom.cloud.run**
 
-Built for the **Montra Composites Competition** (*Not a token* track) with **$0 custom contract deployment** and **zero intermediary contract risk**: every on-chain action (`Zap In`, `Harvest`, `Redeem In-Kind`) targets Montra's official contracts dynamically verified against the pinned Montra Registry (`0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`).
+Built for the **Montra Composites Competition** (*Not a token* track) with **no custom contracts**: every on-chain action (`Zap In`, `Harvest`, `Redeem In-Kind`) targets Montra's official contracts dynamically verified against the pinned Montra Registry (`0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`), and is simulated live on Elysium before signing.
 
 ---
 
@@ -18,24 +18,26 @@ Holding multiple Montra Composites creates hidden single-stock concentration:
 Montra Loom solves this across three focused screens:
 
 1. **Mix & Zap (`/` default view — natural unconnected UX)**
-   - Enter any HYPE budget and weave objective (**Anti-Overlap**, **Balanced**, **Crypto**, **AI & Tech**, or **Custom** sliders).
-   - Optimizes flagship weights over a 1,771-point Simplex grid by minimizing the **Herfindahl-Hirschman Index (HHI)** of true underlying assets (and can rebalance *on top of* an existing wallet's holdings).
-   - Visualizes every basket-to-token thread in an interactive **Look-Through Loom SVG** where overlapping legs pulse in coral.
-   - Compares Uniswap v4 Pool vs `CompositeZapV3` execution paths and opens a centered **Guided Checkout Modal** (`You Pay → You Receive`, 4-step equal-column queue, route leg breakdown, and collapsible Registry + ABI calldata inspector) built directly from live `recipe[].route.hops` with slippage cap (`maxSpend`) & `deadline`.
+   - Enter any HYPE budget and pick from **6 distinct weave modes**:
+     - **Anti-Overlap** — actively penalizes shared legs to achieve **0.0% hidden overlap** on clean splits (`BEDROCK 35% / MEGACAP 40% / COMPUTE 0% / ELON 25%`) while minimizing HHI.
+     - **Max Diversity** — pure **Herfindahl-Hirschman Index (HHI)** minimization across all 4 flagships (`HHI ~1198`).
+     - **Balanced** (~50/50 crypto & US equities with zero overlap), **Crypto** (`>= 60%` crypto), **AI & Tech** (`>= 85%` US equity & AI), and **Custom** sliders.
+   - **Before → After Portfolio Impact:** when connected (or explicitly rebalancing from a Wallet X-Ray address), shows live **Before → After** deltas for Total Portfolio, Hidden Overlap, HHI Concentration, and Top Single Asset, plus a **`New Split | Combined`** toggle on the **Look-Through Loom SVG** (with responsive full-asset mobile breakdown).
+   - **Live-Simulated Guided Checkout Modal:** simulates every `CompositeZapV3.zapIn`, `Composite.redeem`, and `Composite.harvest` on Elysium RPC (`eth_call` + `eth_estimateGas` + Montra's `ceil(estimate × 1.5) + 150,000` gas limit), displays real simulated HYPE spend vs NAV, decodes `Slipped` (`0x26c4c2fa`) & `PartialFill` (`0xbd4c547b`) reverts with 1-click slippage retries, withholds signable calldata in preview mode, re-verifies recipient & re-simulates right before signing, and waits for on-chain `eth_getTransactionReceipt` confirmation.
 
 2. **Wallet X-Ray (Connect Wallet or Explicit Read-Only `0x…` Lookup)**
-   - Never pretends a public wallet is yours — connects cleanly via EIP-1193 (MetaMask/Rabby) on **Elysium Mainnet (`99901`)**, or lets you explicitly inspect any public `0x…` address in strict read-only mode (`READ-ONLY · PUBLIC ADDRESS` banner, no Redeem/Harvest buttons shown for other wallets).
-   - Scans **all 47+ Montra Composites in 1 RPC batch** via Elysium's `Multicall3` (`0xcA11bde05977b3631167028862bE2a173976CA11`), then calls on-chain `previewRedeem(balance)` + `assets()` + `claimMask()`.
-   - Displays exact human-readable token units (zero raw wei), hidden overlap attribution, accrued `rewardsInside`, and — for your own connected wallet — direct official-contract **Harvest** (per-bit revert preflight) & **Redeem In-Kind** (`minOut` slippage protection).
+   - Strict separation between your connected wallet and read-only lookups — inspecting a public `0x…` address never alters Mix Planner unless you explicitly click **Balance in Mix & Zap →**, and never renders Redeem/Harvest buttons on read-only wallets.
+   - Scans **all 50+ Montra Composites in 1 RPC batch** via Elysium's `Multicall3` (`0xcA11bde05977b3631167028862bE2a173976CA11`), then calls on-chain `previewRedeem(balance)` + `assets()` + `claimMask()`.
+   - Flags Montra API `house` lookalike composites, clarifies **Rewards Inside Baskets** (included in NAV), and compares `previewRedeem` **before vs after `harvest(safeMask)`** atomically via Multicall3 so Redeem only warns to harvest first when real claimable rewards exist.
 
 3. **Market Flow & Standalone Alert Script**
-   - Live Elysium Mainnet liquidity & capital flow insights: real-time **US Equity Market Session** (`America/New_York`), top Uniswap v4 LP depth move, same-tx **Atomic Arbitrage** pulse (`mint + pool_sell` / `pool_buy + redeem`), and highest-flow flagship.
-   - Paginated live mainnet activity tape (10 events/page) where clicking any account opens its full look-through X-Ray.
-   - Live public JSON API (`GET /api/flow`) and a downloadable single-file zero-dependency Python alert script (`bot/loom_flow_bot.py`, served directly at `/downloads/loom_flow_bot.py`) for Telegram, Discord, and Slack webhooks.
+   - Live Elysium Mainnet liquidity & capital flow insights: real-time **US Equity Market Session** (`America/New_York`, including NYSE/Nasdaq early closes such as Dec 24 at `13:00 ET`), top Uniswap v4 LP depth move, same-tx **Atomic Arbitrage** pulse (`mint + pool_sell` / `pool_buy + redeem`), `house` lookalike alerts, and highest-flow flagship.
+   - Paginated live mainnet activity tape (10 events/page, including `buy`/`sell` in Swaps & Mints) where clicking any account opens its full look-through X-Ray.
+   - Live public JSON API (`GET /api/flow`) and a downloadable single-file zero-dependency Python alert script (`bot/loom_flow_bot.py`, served at `/downloads/loom_flow_bot.py`) with baseline startup seeding (zero historical spam) and exponential backoff retries (`5s → 60s`).
 
 ---
 
-## Verified Official Contracts Used (No Custom Intermediary Contract)
+## Verified Official Contracts Used (No Custom Contracts)
 
 | Contract | Elysium Mainnet (`99901`) Address | Verification |
 | :--- | :--- | :--- |
@@ -64,7 +66,7 @@ python3 tests/test_loom_live.py
 # One-shot live check against https://montra-loom.cloud.run/api/flow
 python3 bot/loom_flow_bot.py --once --min-lp-hype 5
 
-# Continuous monitoring with Telegram/Discord/Slack webhook
+# Continuous monitoring (seeds existing events on startup, retries with backoff on transient errors)
 python3 bot/loom_flow_bot.py --interval 30 --min-lp-hype 5 --webhook "$LOOM_WEBHOOK_URL"
 ```
 
@@ -73,11 +75,11 @@ python3 bot/loom_flow_bot.py --interval 30 --min-lp-hype 5 --webhook "$LOOM_WEBH
 ## Public JSON API Endpoints
 
 - `GET /api/health` — Live Elysium block, Registry verification status, and upstream cache metrics
-- `GET /api/overview` — Live composites, flagships, pairwise overlap matrix, US market hours, and curated public wallets
-- `GET /api/wallet/{address}` — On-chain `Multicall3` + `previewRedeem` look-through X-Ray
-- `POST /api/plan` — HHI-minimizing anti-overlap HYPE mix optimizer (supports existing wallet rebalancing)
-- `POST /api/tx/zap-in` — Verified `CompositeZapV3.zapIn(Buy)` calldata builder
-- `POST /api/tx/harvest` — Bit-checked `Composite.harvest(safeMask)` calldata builder
-- `POST /api/tx/redeem` — Slippage-protected `Composite.redeem(...)` calldata builder
-- `GET /api/flow` — Live mainnet liquidity insights & activity tape
+- `GET /api/overview` — Live composites, flagships, pairwise overlap matrix, US market hours (incl. early closes), and curated public wallets
+- `GET /api/wallet/{address}` — On-chain `Multicall3` + `previewRedeem` look-through X-Ray & atomic harvest reward check
+- `POST /api/plan` — 6-mode overlap-aware & HHI-minimizing HYPE mix optimizer with `combinedExposure` Before/After metrics
+- `POST /api/tx/zap-in` — Registry-verified, live-simulated `CompositeZapV3.zapIn(Buy)` builder (non-signable in preview mode)
+- `POST /api/tx/harvest` — Bit-checked, live-simulated `Composite.harvest(safeMask)` builder
+- `POST /api/tx/redeem` — Live-simulated `Composite.redeem(...)` builder with `minOut` slippage cap & atomic harvest-first check
+- `GET /api/flow` — Live mainnet liquidity insights, `house` lookalike alerts & activity tape
 - `GET /downloads/loom_flow_bot.py` — Standalone zero-dependency Python alert script download
