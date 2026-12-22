@@ -2041,6 +2041,10 @@ a:focus-visible {
   gap: 12px;
 }
 
+.drawer-body > * {
+  flex-shrink: 0;
+}
+
 /* Visual Swap Flow Card (You Pay -> You Receive) */
 .tx-flow-card {
   position: relative;
