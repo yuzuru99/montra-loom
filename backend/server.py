@@ -46,7 +46,7 @@ engine = LoomEngine(client=client, rpc=rpc)
 
 
 class MixPlanRequest(BaseModel):
-    budgetHype: float = Field(default=10.0, ge=0.1, le=100000.0)
+    budgetHype: float = Field(default=10.0, ge=0.0001, le=100000.0)
     mode: str = Field(default="anti_overlap")
     customWeights: dict[str, float] | None = None
     walletAddress: str | None = None
@@ -69,7 +69,7 @@ class ZapInTxRequest(BaseModel):
     compositeAddress: str
     recipientAddress: str | None = None
     senderAddress: str | None = None
-    hypeAmount: float = Field(ge=0.01, le=50000.0)
+    hypeAmount: float = Field(ge=0.0001, le=50000.0)
     slippageBps: int = Field(default=150, ge=50, le=1000)
 
 

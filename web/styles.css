@@ -910,34 +910,53 @@ a:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
 }
 
 .budget-input-wrap {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 10px;
+  flex: 1 1 200px;
+  gap: 14px;
   min-width: 0;
 }
 
 .budget-input-wrap input {
-  width: 88px;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 120px;
+  max-width: 240px;
+  padding: 2px 4px 2px 0;
   background: transparent;
   border: none;
   outline: none;
   font-family: var(--font-display);
-  font-size: 1.52rem;
+  font-size: 1.56rem;
   font-weight: 600;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
   color: var(--ink-primary);
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.budget-input-wrap input::-webkit-outer-spin-button,
+.budget-input-wrap input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.budget-input-wrap input::placeholder {
+  color: var(--ink-muted);
+  opacity: 0.55;
 }
 
 .token-pill {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: var(--r-pill);
   background: rgba(155, 185, 230, 0.08);
   box-shadow: 0 0 0 1px rgba(155, 185, 230, 0.12);

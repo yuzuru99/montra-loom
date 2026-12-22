@@ -695,7 +695,7 @@ class LoomEngine:
         slippage_bps: int = 150,
     ) -> dict[str, Any]:
         """Compute overlap-aware HYPE split across Montra's verified liquid flagships."""
-        budget_hype = max(0.01, min(100000.0, float(budget_hype)))
+        budget_hype = max(0.0001, min(100000.0, float(budget_hype)))
         slippage_bps = max(25, min(1000, int(slippage_bps)))
 
         composites = self.client.list_all_composites(show="all")
@@ -950,8 +950,8 @@ class LoomEngine:
                 "name": comp["name"],
                 "address": checksum_address(comp["address"]),
                 "weightPct": round(w * 100.0, 1),
-                "allocationHype": round(alloc_hype, 4),
-                "allocationUsd": round(alloc_usd, 2),
+                "allocationHype": round(alloc_hype, 6),
+                "allocationUsd": round(alloc_usd, 4),
                 "navHype": comp["navHype"],
                 "navUsd": comp["navUsd"],
                 "estimatedShares": round(est_shares, 6),
@@ -967,8 +967,8 @@ class LoomEngine:
 
         return {
             "mode": mode,
-            "budgetHype": round(budget_hype, 4),
-            "budgetUsd": round(budget_usd, 2),
+            "budgetHype": round(budget_hype, 6),
+            "budgetUsd": round(budget_usd, 4),
             "hypeUsd": round(hype_usd, 4),
             "slippageBps": slippage_bps,
             "marketHours": market_hours,
@@ -1211,7 +1211,7 @@ class LoomEngine:
                 raise ValueError("Refusing to build Zap calldata for a zero or burn recipient address. Connect a real wallet.")
             norm_sender = normalize_address(sender_address) if sender_address else norm_to
 
-        hype_amount = max(0.01, min(50000.0, float(hype_amount)))
+        hype_amount = max(0.0001, min(50000.0, float(hype_amount)))
         slippage_bps = max(50, min(1000, int(slippage_bps)))
 
         detail = self.client.get_composite(norm_comp)
@@ -1230,7 +1230,7 @@ class LoomEngine:
 
         # Target shares so total expected spend ~ hype_amount; msg.value includes exact user slippage cap
         target_shares = hype_amount / nav_hype
-        shares_wei = max(10**12, int(target_shares * 1e18))
+        shares_wei = max(10**10, int(target_shares * 1e18))
 
         routes: list[list[dict[str, Any]]] = []
         max_spend: list[int] = []
@@ -1243,8 +1243,9 @@ class LoomEngine:
                 raise ValueError(f"Missing route metadata for leg {asset_addr}.")
             w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
             leg_est_hype = hype_amount * w_frac
-            # Per-leg maxSpend applies user's exact slippage buffer + tiny 0.001 HYPE rounding cushion
-            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + slippage_bps / 10000.0) * 1e18)) + (10**15)
+            # Per-leg maxSpend applies user's exact slippage buffer + tiny proportional rounding cushion (capped at 0.001 HYPE)
+            cushion_wei = min(10**15, max(10**13, int(leg_est_hype * 1e18 * 0.02)))
+            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + slippage_bps / 10000.0) * 1e18)) + cushion_wei
             max_spend.append(leg_max_wei)
             leg_sym = rec.get("symbol") or asset_addr[:8]
             leg_symbols.append(leg_sym)
@@ -1271,9 +1272,9 @@ class LoomEngine:
             route_summary.append({
                 "symbol": leg_sym,
                 "weightPct": round(w_frac * 100.0, 2),
-                "estHype": round(leg_est_hype, 4),
+                "estHype": round(leg_est_hype, 6),
                 "simulatedHype": None,
-                "maxHype": round(leg_max_wei / 1e18, 4),
+                "maxHype": round(leg_max_wei / 1e18, 6),
                 "route": hop_desc,
             })
 
@@ -1303,10 +1304,10 @@ class LoomEngine:
         spent_legs = sim.get("spentPerLegWei") or []
         if len(spent_legs) == len(route_summary):
             for row, s_wei in zip(route_summary, spent_legs):
-                row["simulatedHype"] = round(s_wei / 1e18, 4)
+                row["simulatedHype"] = round(s_wei / 1e18, 6)
 
         simulated_cost_hype = sim.get("spentTotalHype")
-        display_cost_hype = round(simulated_cost_hype, 4) if simulated_cost_hype is not None else round(hype_amount, 4)
+        display_cost_hype = round(simulated_cost_hype, 6) if simulated_cost_hype is not None else round(hype_amount, 6)
         market_hours = get_us_market_status()
         has_eq = any(is_equity_symbol(r["symbol"]) for r in route_summary)
 
@@ -1328,8 +1329,8 @@ class LoomEngine:
             "recipient": None if is_preview else checksum_address(norm_to),
             "sender": None if is_preview else checksum_address(norm_sender),
             "value": hex(total_value_wei),
-            "valueHype": round(total_value_wei / 1e18, 4),
-            "estCostHype": round(hype_amount, 4),
+            "valueHype": round(total_value_wei / 1e18, 6),
+            "estCostHype": round(hype_amount, 6),
             "simulatedCostHype": display_cost_hype,
             "costDeltaPct": round(((display_cost_hype - hype_amount) / hype_amount) * 100.0, 2) if hype_amount > 0 else 0.0,
             # NEVER return signable calldata in preview mode!

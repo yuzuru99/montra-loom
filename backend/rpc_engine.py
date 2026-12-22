@@ -422,16 +422,39 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
             ),
         }
 
-    # 4. Expired() -> 0x203d82d8 / DeadlineExpired() -> 0x1ab7da6b
-    if data_hex.startswith("0x203d82d8") or data_hex.startswith("0x1ab7da6b"):
+    # 4. CompositeZapV3 Expired(uint256) -> 0xf80dbaea (plus Expired() 0x203d82d8 / DeadlineExpired() 0x1ab7da6b)
+    if (
+        data_hex.startswith("0xf80dbaea")
+        or data_hex.startswith("0x203d82d8")
+        or data_hex.startswith("0x1ab7da6b")
+    ):
         return {
             "code": "Expired",
             "insufficientFunds": False,
             "insufficientLiquidity": False,
-            "message": "Transaction deadline expired. Refresh quote to build a fresh transaction before signing.",
+            "message": "Transaction deadline expired (Expired). Refresh quote to build a fresh transaction before signing.",
         }
 
-    # 5. Standard Solidity Error(string) -> 0x08c379a0
+    # 5. CompositeZapV3 Short(uint256 have, uint256 need) -> 0x994fecf5
+    if data_hex.startswith("0x994fecf5"):
+        if len(data_hex) >= 10 + 128:
+            raw = bytes.fromhex(data_hex[10 : 10 + 128])
+            v0 = int.from_bytes(raw[0:32], "big") / 1e18
+            v1 = int.from_bytes(raw[32:64], "big") / 1e18
+            msg = (
+                f"Insufficient HYPE value sent (Short): attached {v0:.6f} HYPE vs {v1:.6f} HYPE required. "
+                "Refresh quote or increase slippage buffer."
+            )
+        else:
+            msg = "Insufficient HYPE value sent (Short) to cover total leg spend. Refresh quote or increase slippage buffer."
+        return {
+            "code": "Short",
+            "insufficientFunds": False,
+            "insufficientLiquidity": False,
+            "message": msg,
+        }
+
+    # 6. Standard Solidity Error(string) -> 0x08c379a0
     if data_hex.startswith("0x08c379a0") and len(data_hex) >= 10 + 128:
         try:
             raw = bytes.fromhex(data_hex[10:])

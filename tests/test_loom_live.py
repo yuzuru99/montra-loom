@@ -126,9 +126,18 @@ def run_all() -> None:
     assert tx_pf["simulation"]["routeOk"] is False, "COMPUTE 200 HYPE should catch PartialFill"
     pf_err = tx_pf["simulation"].get("decodedError") or {}
     assert pf_err.get("code") == "PartialFill" and pf_err.get("insufficientLiquidity") is True, f"Expected PartialFill, got {pf_err}"
+
+    # Verify micro HYPE zap (0.001 HYPE) simulates cleanly + Expired (0xf80dbaea) & Short (0x994fecf5) decode cleanly
+    from backend.rpc_engine import decode_revert_error
+    tx_micro = eng.build_zap_in_tx(BEDROCK, None, hype_amount=0.001, slippage_bps=150)
+    assert tx_micro["simulation"]["routeOk"] is True, f"0.001 HYPE micro zap failed: {tx_micro['simulation']}"
+    exp_dec = decode_revert_error({"message": "execution reverted", "data": "0xf80dbaea" + "0" * 64})
+    assert exp_dec["code"] == "Expired", exp_dec
+    short_dec = decode_revert_error({"message": "execution reverted", "data": "0x994fecf5" + hex(10**18)[2:].zfill(64) + hex(2 * 10**18)[2:].zfill(64)})
+    assert short_dec["code"] == "Short" and "1.000000" in short_dec["message"], short_dec
     print(
-        f"[PASS] Pre-sign decoders: COMPUTE 25 HYPE -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); "
-        f"200 HYPE -> PartialFill ({pf_err.get('legSymbol')}); 25 HYPE @ 5% passed (sim={tx_ok25['simulatedCostHype']:.4f} HYPE)"
+        f"[PASS] Pre-sign decoders & micro zap: COMPUTE 25 -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); "
+        f"200 -> PartialFill ({pf_err.get('legSymbol')}); Expired/Short decoded; 0.001 HYPE BEDROCK sim={tx_micro['simulatedCostHype']:.6f}"
     )
 
     # 8. Verify Failed Registry (0x0 Zap) is NEVER cached and ALWAYS rejected before signing/simulating

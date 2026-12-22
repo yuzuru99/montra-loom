@@ -27,6 +27,7 @@
     flowPage: 1,
 
     budgetHype: 10,
+    budgetValid: true,
     mode: "anti_overlap",
     slippageBps: 150,
     customWeights: { BEDROCK: 35, MEGACAP: 40, COMPUTE: 0, ELON: 25 },
@@ -49,6 +50,7 @@
     txQueue: [],
     txQueueIdx: 0,
     txQueueDone: new Set(),
+    txQueueAccount: null,
 
     animatedNums: {},
   };
@@ -70,6 +72,15 @@
     const n = Number(val || 0);
     if (!Number.isFinite(n)) return "0";
     return n.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  }
+
+  function fmtHype(val, baseDec = 3) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || n === 0) return fmtNum(0, baseDec);
+    const abs = Math.abs(n);
+    if (abs < 0.001) return fmtNum(n, 5);
+    if (abs < 0.1) return fmtNum(n, 4);
+    return fmtNum(n, baseDec);
   }
 
   function fmtUnits(val) {
@@ -583,7 +594,7 @@
     const addedUsd = Math.max(0, afterUsd - beforeUsd);
     if ($("baTotalVal")) $("baTotalVal").textContent = `${fmtUsd(beforeUsd)} → ${fmtUsd(afterUsd)}`;
     if ($("baTotalDelta")) {
-      $("baTotalDelta").textContent = `+${fmtUsd(addedUsd)} (${fmtNum(plan.budgetHype, 2)} HYPE added)`;
+      $("baTotalDelta").textContent = `+${fmtUsd(addedUsd)} (${fmtHype(plan.budgetHype, 2)} HYPE added)`;
       $("baTotalDelta").className = "ba-delta";
     }
 
@@ -634,7 +645,7 @@
     const bySym = Object.fromEntries(flagships.map((f) => [f.symbol, f]));
     const syms = flagships.map((f) => f.symbol);
     const hypeUsd = Number(state.overview.hypeUsd || 0);
-    const budgetHype = Math.max(0.01, Number(state.budgetHype || 10));
+    const budgetHype = Math.max(0.0001, Number(state.budgetHype || 10));
     const budgetUsd = budgetHype * hypeUsd;
 
     const existingUsdByTok = {};
@@ -882,8 +893,8 @@
         name: comp.name,
         address: comp.address,
         weightPct: Number((w * 100).toFixed(1)),
-        allocationHype: Number(allocHype.toFixed(4)),
-        allocationUsd: Number(allocUsd.toFixed(2)),
+        allocationHype: Number(allocHype.toFixed(6)),
+        allocationUsd: Number(allocUsd.toFixed(4)),
         navHype: comp.navHype,
         navUsd: comp.navUsd,
         estimatedShares: Number(estShares.toFixed(6)),
@@ -899,8 +910,8 @@
     const topExisting = useExisting && ctx.data.underlying && ctx.data.underlying[0] ? ctx.data.underlying[0] : { symbol: "-", sharePct: 0 };
     return {
       mode: state.mode,
-      budgetHype: Number(budgetHype.toFixed(4)),
-      budgetUsd: Number(budgetUsd.toFixed(2)),
+      budgetHype: Number(budgetHype.toFixed(6)),
+      budgetUsd: Number(budgetUsd.toFixed(4)),
       hypeUsd,
       slippageBps: state.slippageBps,
       existingWallet: useExisting
@@ -943,6 +954,7 @@
   }
 
   async function loadMixPlan() {
+    if (!state.budgetValid) return state.plan;
     const reqId = ++state.mixPlanRequestId;
     const localPlan = computePlanLocally();
     if (localPlan) {
@@ -955,14 +967,14 @@
 
     try {
       const plan = await apiPost("/api/plan", {
-        budgetHype: Math.max(0.01, Number(state.budgetHype || 10)),
+        budgetHype: Math.max(0.0001, Number(state.budgetHype || 10)),
         mode: state.mode,
         customWeights: state.mode === "custom" ? state.customWeights : null,
         walletAddress: useWallet,
         slippageBps: state.slippageBps,
       });
       // Discard out-of-order stale /api/plan responses (e.g. rapid 25 -> 1 HYPE click)
-      if (reqId !== state.mixPlanRequestId) return state.plan;
+      if (reqId !== state.mixPlanRequestId || !state.budgetValid) return state.plan;
       state.plan = plan;
       renderMixPlan(plan);
       return plan;
@@ -1009,11 +1021,11 @@
       const leftBaskets = plan.allocations.map((a) => ({
         symbol: a.symbol,
         weightPct: a.weightPct,
-        subLabel: `${fmtNum(a.allocationHype, 2)} HYPE`,
+        subLabel: `${fmtHype(a.allocationHype, 2)} HYPE`,
       }));
       const captionLeft = hasWallet
-        ? `New ${fmtNum(plan.budgetHype, 2)} HYPE split (rebalancing ${shortAddr(plan.existingWallet.wallet)})`
-        : `${fmtNum(plan.budgetHype, 2)} HYPE woven across ${activeCount} flagship${activeCount === 1 ? "" : "s"}`;
+        ? `New ${fmtHype(plan.budgetHype, 2)} HYPE split (rebalancing ${shortAddr(plan.existingWallet.wallet)})`
+        : `${fmtHype(plan.budgetHype, 2)} HYPE woven across ${activeCount} flagship${activeCount === 1 ? "" : "s"}`;
       renderLoomSVG($("mixLoomStage"), leftBaskets, exp.underlying, captionLeft, "Coral = overlapping leg", "#allocCardsList .alloc-card");
       renderMobileLoomList($("mixLoomMobileList"), exp.underlying);
     }
@@ -1028,7 +1040,7 @@
   }
 
   function renderMixPlan(plan) {
-    animateMetric("metricPlannedBudget", plan.budgetHype, (v) => `${fmtNum(v, 2)} HYPE`);
+    animateMetric("metricPlannedBudget", plan.budgetHype, (v) => `${fmtHype(v, 2)} HYPE`);
     if ($("metricPlannedUsd")) $("metricPlannedUsd").textContent = `${fmtUsd(plan.budgetUsd)} · @ ${fmtUsd(plan.hypeUsd)}/HYPE`;
     if ($("budgetUsdInline")) $("budgetUsdInline").textContent = `≈ ${fmtUsd(plan.budgetUsd)}`;
 
@@ -1113,7 +1125,7 @@
           : `<button type="button" class="btn-zap-pill zap-in-trigger"
                 data-addr="${escHtml(a.address)}"
                 data-sym="${escHtml(a.symbol)}"
-                data-hype="${a.allocationHype}">Zap In</button>
+                data-hype="${a.allocationHype}"${state.budgetValid ? "" : " disabled"}>Zap In</button>
              <a href="${escHtml(a.montraUrl)}" target="_blank" rel="noopener noreferrer" class="btn-ghost-sm" title="Swap on official Montra Pool">Pool ↗</a>`;
 
         return `
@@ -1128,8 +1140,8 @@
               <div class="alloc-actions">${actionBtns}</div>
             </div>
             <div class="alloc-metrics-row">
-              <span><strong>${fmtNum(a.allocationHype, 3)} HYPE</strong> · ${fmtUsd(a.allocationUsd)}</span>
-              <span>${skipped ? "—" : `≈ ${fmtNum(a.estimatedShares, 3)} sh`}</span>
+              <span><strong>${fmtHype(a.allocationHype, 3)} HYPE</strong> · ${fmtUsd(a.allocationUsd)}</span>
+              <span>${skipped ? "—" : `≈ ${fmtUnits(a.estimatedShares)} sh`}</span>
             </div>
             <div class="alloc-route-note">
               <span>${escHtml(a.routeRecommendation)}</span>
@@ -1154,6 +1166,7 @@
     cardsEl.querySelectorAll(".zap-in-trigger").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (!state.budgetValid) return;
         triggerImpactSheen(btn);
         openSingleZapInDrawer(btn.dataset.addr, btn.dataset.sym, Number(btn.dataset.hype), null, true);
       });
@@ -1169,13 +1182,15 @@
           updateMixVisualsWithoutRebuildingSliders(local);
         }
       });
-      slider.addEventListener("change", () => loadMixPlan());
+      slider.addEventListener("change", () => {
+        if (state.budgetValid) loadMixPlan();
+      });
     });
 
     if ($("batchSummaryLine")) {
-      $("batchSummaryLine").textContent = `${activeCount} basket${activeCount === 1 ? "" : "s"} · ${fmtNum(plan.budgetHype, 2)} HYPE (${fmtUsd(plan.budgetUsd)})`;
+      $("batchSummaryLine").textContent = `${activeCount} basket${activeCount === 1 ? "" : "s"} · ${fmtHype(plan.budgetHype, 2)} HYPE (${fmtUsd(plan.budgetUsd)})`;
     }
-    if ($("zapAllBtn")) $("zapAllBtn").disabled = activeCount === 0;
+    if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || activeCount === 0;
 
     renderMixLoomDiagram(plan);
     updateWalletRebalanceRibbon();
@@ -1205,7 +1220,7 @@
       if (pctEl) pctEl.textContent = `${a.weightPct.toFixed(0)}%`;
       const metricsEl = card.querySelector(".alloc-metrics-row");
       if (metricsEl) {
-        metricsEl.innerHTML = `<span><strong>${fmtNum(a.allocationHype, 3)} HYPE</strong> · ${fmtUsd(a.allocationUsd)}</span><span>${a.allocationHype <= 0 ? "—" : `≈ ${fmtNum(a.estimatedShares, 3)} sh`}</span>`;
+        metricsEl.innerHTML = `<span><strong>${fmtHype(a.allocationHype, 3)} HYPE</strong> · ${fmtUsd(a.allocationUsd)}</span><span>${a.allocationHype <= 0 ? "—" : `≈ ${fmtUnits(a.estimatedShares)} sh`}</span>`;
       }
       const btn = card.querySelector(".zap-in-trigger");
       if (btn) btn.dataset.hype = String(a.allocationHype);
@@ -1649,6 +1664,7 @@
     state.txQueue = [];
     state.txQueueIdx = 0;
     state.txQueueDone = new Set();
+    state.txQueueAccount = null;
   }
 
   async function rebuildOpenDrawerForActiveAccount(options = {}) {
@@ -1657,35 +1673,37 @@
     const ctx = state.drawerContext;
     if (ctx.action === "zapIn") {
       if (state.txQueue.length > 0) {
-        if (syncFromPlan && state.plan && Array.isArray(state.plan.allocations)) {
-          const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) > 0);
+        const activeAccLower = state.connectedWallet ? state.connectedWallet.toLowerCase() : null;
+        const sameQueueAccount = Boolean(
+          activeAccLower && state.txQueueAccount && activeAccLower === state.txQueueAccount
+        );
+        // Preserve already-completed ✓ steps if the wallet was locked/reconnected for the SAME account!
+        const preserveProgress = state.txQueueDone.size > 0 && (!activeAccLower || sameQueueAccount);
+        if (syncFromPlan && !preserveProgress && state.plan && Array.isArray(state.plan.allocations)) {
+          const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.0001);
           if (updatedSteps.length) {
             state.txQueue = updatedSteps;
             state.txQueueIdx = 0;
             state.txQueueDone = new Set();
           }
+          state.txQueueAccount = activeAccLower;
+        } else if (activeAccLower && !state.txQueueAccount) {
+          state.txQueueAccount = activeAccLower;
         }
         await loadCurrentQueueStep(ctx.slippageBps);
       } else {
         let nextHype = ctx.hypeAmount;
+        let rebalanceNote = null;
         if (syncFromPlan && ctx.fromPlan && state.plan && Array.isArray(state.plan.allocations)) {
           const match = state.plan.allocations.find((a) => a.symbol === ctx.symbol);
-          if (match && Number(match.allocationHype || 0) >= 0.01) {
+          if (match && Number(match.allocationHype || 0) >= 0.0001) {
             nextHype = Number(match.allocationHype);
           } else if (match && Number(match.allocationHype || 0) <= 0) {
-            // Rebalanced plan dropped this composite to 0% because the wallet already holds it
-            const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) > 0);
-            if (updatedSteps.length) {
-              state.txQueue = updatedSteps;
-              state.txQueueIdx = 0;
-              state.txQueueDone = new Set();
-              toast(`Your wallet already holds ${ctx.symbol} — switched checkout to your rebalanced split.`, "info");
-              await loadCurrentQueueStep(ctx.slippageBps);
-              return;
-            }
+            // Stay on the composite the user explicitly clicked — NEVER jump to another composite silently!
+            rebalanceNote = `Note: your connected wallet already holds ${ctx.symbol} (the rebalanced plan recommends 0% additional ${ctx.symbol}). You can still Zap ${ctx.symbol} below, or close and use Zap full split.`;
           }
         }
-        await openSingleZapInDrawer(ctx.compositeAddr, ctx.symbol, nextHype, ctx.slippageBps, Boolean(ctx.fromPlan));
+        await openSingleZapInDrawer(ctx.compositeAddr, ctx.symbol, nextHype, ctx.slippageBps, Boolean(ctx.fromPlan), rebalanceNote);
       }
     } else if (ctx.action === "harvest") {
       await openHarvestDrawer(ctx.compositeAddr, ctx.symbol);
@@ -1719,7 +1737,7 @@
         return `
           <button type="button" class="queue-step-pill ${isCur ? "is-current" : ""} ${isDone ? "is-done" : ""}" data-qidx="${idx}">
             <span class="qstep-top"><span class="qstep-num">${badge}</span><span class="qstep-sym">${escHtml(item.symbol)}</span></span>
-            <span class="qstep-amt">${fmtNum(item.allocationHype, 1)} HYPE</span>
+            <span class="qstep-amt">${fmtHype(item.allocationHype, 2)} HYPE</span>
           </button>`;
       })
       .join("");
@@ -1745,12 +1763,13 @@
   }
 
   async function openBatchZapQueue() {
-    if (!state.plan || !state.plan.allocations) return;
-    const steps = state.plan.allocations.filter((a) => a.allocationHype > 0);
+    if (!state.budgetValid || !state.plan || !state.plan.allocations) return;
+    const steps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.0001);
     if (!steps.length) return;
     state.txQueue = steps;
     state.txQueueIdx = 0;
     state.txQueueDone = new Set();
+    state.txQueueAccount = state.connectedWallet ? state.connectedWallet.toLowerCase() : null;
     await loadCurrentQueueStep();
   }
 
@@ -1759,18 +1778,20 @@
     if (!step) return;
     openDrawerShell(`GUIDED ZAP · STEP ${state.txQueueIdx + 1} OF ${state.txQueue.length}`, `Zap into ${step.symbol}`, true);
     renderQueueStepper();
-    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps, true);
+    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps, true, null);
   }
 
-  async function openSingleZapInDrawer(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false) {
+  async function openSingleZapInDrawer(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false, extraNote = null) {
+    if (fromPlan && !state.budgetValid) return;
     state.txQueue = [];
     state.txQueueIdx = 0;
     state.txQueueDone = new Set();
+    state.txQueueAccount = null;
     openDrawerShell("OFFICIAL MONTRA COMPOSITEZAPV3", `Zap into ${symbol}`, false);
-    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps, fromPlan);
+    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps, fromPlan, extraNote);
   }
 
-  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false) {
+  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false, extraNote = null) {
     const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps);
     state.drawerContext = {
       action: "zapIn",
@@ -1779,13 +1800,14 @@
       hypeAmount: Number(hypeAmount),
       slippageBps: usedSlippage,
       fromPlan: Boolean(fromPlan),
+      extraNote: extraNote || null,
     };
 
     const reqId = ++state.drawerRequestId;
-    if (!Number.isFinite(Number(hypeAmount)) || Number(hypeAmount) < 0.01) {
-      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.01 HYPE. Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
+    if (!Number.isFinite(Number(hypeAmount)) || Number(hypeAmount) < 0.0001) {
+      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.0001 HYPE. Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
       $("confirmTxBtn").disabled = true;
-      $("confirmTxBtn").textContent = "Minimum 0.01 HYPE";
+      $("confirmTxBtn").textContent = "Minimum 0.0001 HYPE";
       return;
     }
 
@@ -1800,7 +1822,10 @@
       });
       // Race-condition guard: discard stale responses if user clicked Next or closed modal
       if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
-      renderDrawerPayload(tx);
+      const noteHtml = extraNote
+        ? `<div class="tx-inline-note is-warn"><span class="tx-note-dot"></span><span>${escHtml(extraNote)}</span></div>`
+        : "";
+      renderDrawerPayload(tx, noteHtml);
       if (!state.connectedWallet) {
         $("txDrawerStatus").textContent = "Preview mode · calldata is withheld until you connect your Elysium wallet.";
       }
@@ -1821,6 +1846,8 @@
   }
 
   function renderDrawerPayload(tx, extraControlsHtml = "") {
+    // Record local browser receipt time so PC clock skew never triggers false quote expiry!
+    tx._receivedAt ??= Date.now();
     state.pendingTx = tx;
     const isConnected = Boolean(state.connectedWallet);
     const hypeUsd = (state.overview && state.overview.hypeUsd) || (state.plan && state.plan.hypeUsd) || 0;
@@ -1895,11 +1922,11 @@
               <span class="mono-sm muted">${escHtml(simUsd)}${escHtml(deltaStr)}</span>
             </div>
             <div class="tx-slot-main">
-              <span class="tx-big-num">${fmtNum(simCost, 4)}</span>
+              <span class="tx-big-num">${fmtHype(simCost, 4)}</span>
               <span class="token-pill"><span class="token-dot dot-hype"></span>HYPE</span>
             </div>
             <div class="tx-slot-foot">
-              <span>Max cap <strong>${fmtNum(tx.valueHype, 3)} HYPE</strong> (${(Number(tx.slippageBps || 150) / 100).toFixed(1)}% slip)</span>
+              <span>Max cap <strong>${fmtHype(tx.valueHype, 3)} HYPE</strong> (${(Number(tx.slippageBps || 150) / 100).toFixed(1)}% slip)</span>
               <span class="loom-text">Unspent auto-refunds</span>
             </div>
           </div>
@@ -1914,7 +1941,7 @@
               <span class="mono-sm muted">${escHtml(recLine)}</span>
             </div>
             <div class="tx-slot-main">
-              <span class="tx-big-num loom-text">≈ ${fmtNum(tx.shares, 4)}</span>
+              <span class="tx-big-num loom-text">≈ ${fmtUnits(tx.shares)}</span>
               <span class="token-pill"><span class="token-dot ${dotClassFor(sym)}"></span>${escHtml(sym)}</span>
             </div>
           </div>
@@ -1931,7 +1958,7 @@
               <span class="mono-sm muted">In-kind exit</span>
             </div>
             <div class="tx-slot-main">
-              <span class="tx-big-num">${fmtNum(tx.shares, 4)}</span>
+              <span class="tx-big-num">${fmtUnits(tx.shares)}</span>
               <span class="token-pill"><span class="token-dot ${dotClassFor(sym)}"></span>${escHtml(sym)}</span>
             </div>
           </div>
@@ -1979,8 +2006,8 @@
               .map((leg) => {
                 const capText =
                   leg.simulatedHype !== null && leg.simulatedHype !== undefined
-                    ? `sim. ${fmtNum(leg.simulatedHype, 3)} · max ${fmtNum(leg.maxHype, 3)} HYPE`
-                    : `max ${fmtNum(leg.maxHype, 3)} HYPE`;
+                    ? `sim. ${fmtHype(leg.simulatedHype, 3)} · max ${fmtHype(leg.maxHype, 3)} HYPE`
+                    : `max ${fmtHype(leg.maxHype, 3)} HYPE`;
                 return `
                 <div class="tx-leg-row">
                   <div class="tx-leg-main">
@@ -2102,7 +2129,7 @@
         });
         syncSliderThumb($("slipTray"), ".tray-thumb", ".tray-btn.is-active");
         if (state.txQueue.length > 0) loadCurrentQueueStep(bps);
-        else openSingleZapInDrawer(state.drawerContext.compositeAddr, state.drawerContext.symbol, state.drawerContext.hypeAmount, bps, Boolean(state.drawerContext.fromPlan));
+        else openSingleZapInDrawer(state.drawerContext.compositeAddr, state.drawerContext.symbol, state.drawerContext.hypeAmount, bps, Boolean(state.drawerContext.fromPlan), state.drawerContext.extraNote);
       });
     });
 
@@ -2171,6 +2198,7 @@
 
   async function openHarvestDrawer(compositeAddr, symbol) {
     state.txQueue = [];
+    state.txQueueAccount = null;
     state.drawerContext = { action: "harvest", compositeAddr, symbol };
     openDrawerShell("OFFICIAL MONTRA COMPOSITE", `Harvest Rewards · ${symbol}`, false);
     const reqId = ++state.drawerRequestId;
@@ -2191,6 +2219,7 @@
 
   async function openRedeemDrawer(compositeAddr, symbol, walletAddr, sharesPct = 100) {
     state.txQueue = [];
+    state.txQueueAccount = null;
     state.drawerContext = { action: "redeem", compositeAddr, symbol, walletAddr, sharesPct };
     openDrawerShell("OFFICIAL MONTRA COMPOSITE", `Redeem In-Kind · ${symbol}`, false);
     const reqId = ++state.drawerRequestId;
@@ -2339,11 +2368,9 @@
       return;
     }
 
-    // 3. Block stale/expired quotes (>2 min old or within 60s of on-chain deadline) before popping up wallet!
-    const nowSec = Math.floor(Date.now() / 1000);
-    const nearDeadline = tx.deadline && nowSec >= Number(tx.deadline) - 60;
-    const quoteStale = tx.builtAt && nowSec - Number(tx.builtAt) >= 120;
-    if (nearDeadline || quoteStale) {
+    // 3. Block stale quotes using LOCAL browser receipt time (immune to PC-vs-server clock skew!)
+    const elapsedMs = Date.now() - Number(tx._receivedAt || Date.now());
+    if (elapsedMs >= 120000) {
       $("txDrawerStatus").textContent = "Quote expired — refreshing deadline & live simulation…";
       await rebuildOpenDrawerForActiveAccount();
       toast("Quote expired — refreshed with a new 10-minute deadline & live simulation. Review & confirm again.", "info");
@@ -2372,8 +2399,8 @@
         }
         if (jitSim.gasLimit) freshGasLimit = jitSim.gasLimit;
       } catch {
-        // If direct browser CORS/RPC call fails transiently, fall back to backend fresh rebuild if > 30s old
-        if (tx.builtAt && nowSec - Number(tx.builtAt) >= 30) {
+        // If direct browser CORS/RPC call fails transiently, fall back to backend fresh rebuild if > 30s local elapsed
+        if (elapsedMs >= 30000) {
           state.txSubmitting = false;
           await rebuildOpenDrawerForActiveAccount();
           toast("Refreshed quote via live backend simulation. Review & confirm again.", "info");
@@ -2419,6 +2446,7 @@
 
         // Mark step ✓ ONLY after on-chain receipt status === 0x1!
         if (state.txQueue.length > 0) {
+          state.txQueueAccount = liveAcc.toLowerCase();
           state.txQueueDone.add(stepIdxAtSubmit);
           renderQueueStepper();
           const nextIdx = state.txQueue.findIndex((_, i) => !state.txQueueDone.has(i));
@@ -2456,6 +2484,20 @@
     }
   }
 
+  function setBudgetInvalidUI(message) {
+    state.budgetValid = false;
+    state.mixPlanRequestId += 1;
+    document.querySelectorAll("#budgetTray [data-budget]").forEach((p) => p.classList.remove("is-active"));
+    const thumb = $("budgetTray") && $("budgetTray").querySelector(".tray-thumb");
+    if (thumb) thumb.classList.remove("is-ready");
+    if ($("budgetUsdInline")) $("budgetUsdInline").textContent = message;
+    if ($("batchSummaryLine")) $("batchSummaryLine").textContent = message;
+    if ($("zapAllBtn")) $("zapAllBtn").disabled = true;
+    document.querySelectorAll("#allocCardsList .zap-in-trigger").forEach((b) => {
+      b.disabled = true;
+    });
+  }
+
   // =========================================================================
   // EVENT WIRING & INITIALIZATION
   // =========================================================================
@@ -2478,8 +2520,14 @@
 
     let budgetTimer = null;
     $("budgetInput").addEventListener("input", (e) => {
-      const val = parseFloat(e.target.value);
-      if (!Number.isFinite(val) || val < 0.01) return;
+      clearTimeout(budgetTimer);
+      const raw = String(e.target.value || "").trim();
+      const val = parseFloat(raw);
+      if (!raw || !Number.isFinite(val) || val < 0.0001) {
+        setBudgetInvalidUI(!raw || val === 0 ? "Enter HYPE amount (min 0.0001)" : "Min budget: 0.0001 HYPE");
+        return;
+      }
+      state.budgetValid = true;
       state.budgetHype = val;
       state.mixPlanRequestId += 1;
       document.querySelectorAll("#budgetTray [data-budget]").forEach((p) => {
@@ -2491,7 +2539,6 @@
         state.plan = local;
         renderMixPlan(local);
       }
-      clearTimeout(budgetTimer);
       budgetTimer = setTimeout(loadMixPlan, 220);
     });
 
@@ -2499,6 +2546,7 @@
       btn.addEventListener("click", () => {
         clearTimeout(budgetTimer);
         const val = Number(btn.dataset.budget);
+        state.budgetValid = true;
         state.budgetHype = val;
         $("budgetInput").value = String(val);
         document.querySelectorAll("#budgetTray [data-budget]").forEach((p) => p.classList.toggle("is-active", p === btn));
@@ -2513,7 +2561,7 @@
         state.mode = btn.dataset.mode;
         document.querySelectorAll("#modeTray [data-mode]").forEach((b) => b.classList.toggle("is-active", b === btn));
         syncSliderThumb($("modeTray"), ".tray-thumb", ".tray-btn.is-active");
-        loadMixPlan();
+        if (state.budgetValid) loadMixPlan();
       });
     });
 
@@ -2522,7 +2570,7 @@
         state.slippageBps = Number(btn.dataset.slip);
         document.querySelectorAll("#slipTray .slip-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
         syncSliderThumb($("slipTray"), ".tray-thumb", ".tray-btn.is-active");
-        loadMixPlan();
+        if (state.budgetValid) loadMixPlan();
       });
     });
 
@@ -2537,7 +2585,7 @@
 
     $("includeExistingToggle").addEventListener("change", (e) => {
       state.includeExistingInPlan = e.target.checked;
-      loadMixPlan();
+      if (state.budgetValid) loadMixPlan();
     });
 
     if ($("clearRebalanceBtn")) {
@@ -2545,11 +2593,12 @@
         state.rebalanceSource =
           state.connectedWallet && state.ownWalletData && state.ownWalletData.positionCount > 0 ? "own" : null;
         updateWalletRebalanceRibbon();
-        loadMixPlan();
+        if (state.budgetValid) loadMixPlan();
       });
     }
 
     $("zapAllBtn").addEventListener("click", () => {
+      if (!state.budgetValid) return;
       triggerImpactSheen($("zapAllBtn"));
       openBatchZapQueue();
     });
@@ -2576,7 +2625,7 @@
       state.includeExistingInPlan = true;
       $("includeExistingToggle").checked = true;
       switchTab("mix");
-      loadMixPlan();
+      if (state.budgetValid) loadMixPlan();
     });
     $("goPlanFromZeroBtn").addEventListener("click", () => switchTab("mix"));
 
@@ -2622,6 +2671,12 @@
     if (window.ethereum && window.ethereum.on) {
       window.ethereum.on("accountsChanged", async (accs) => {
         const nextAcc = accs && accs.length ? accs[0] : null;
+        // Ignore duplicate accountsChanged events for the SAME account (prevents re-enabling Confirm mid-sign!)
+        if (nextAcc && state.connectedWallet && nextAcc.toLowerCase() === state.connectedWallet.toLowerCase()) {
+          return;
+        }
+        if (!nextAcc && !state.connectedWallet) return;
+
         state.connectedWallet = nextAcc;
         state.ownWalletData = null;
         if (!nextAcc && state.rebalanceSource === "own") state.rebalanceSource = null;
@@ -2635,7 +2690,7 @@
             renderWalletXray(state.inspectedWalletData, false);
           }
           updateWalletRebalanceRibbon();
-          await loadMixPlan();
+          if (state.budgetValid) await loadMixPlan();
         }
 
         // Rebuild open modal AFTER wallet holdings + plan finish syncing so queue & recipient match the new account!
