@@ -645,7 +645,7 @@
     const bySym = Object.fromEntries(flagships.map((f) => [f.symbol, f]));
     const syms = flagships.map((f) => f.symbol);
     const hypeUsd = Number(state.overview.hypeUsd || 0);
-    const budgetHype = Math.max(0.0001, Number(state.budgetHype || 10));
+    const budgetHype = Math.max(0.01, Number(state.budgetHype || 10));
     const budgetUsd = budgetHype * hypeUsd;
 
     const existingUsdByTok = {};
@@ -967,7 +967,7 @@
 
     try {
       const plan = await apiPost("/api/plan", {
-        budgetHype: Math.max(0.0001, Number(state.budgetHype || 10)),
+        budgetHype: Math.max(0.01, Number(state.budgetHype || 10)),
         mode: state.mode,
         customWeights: state.mode === "custom" ? state.customWeights : null,
         walletAddress: useWallet,
@@ -1120,12 +1120,20 @@
              </div>`
           : `<div class="alloc-bar-track"><div class="alloc-bar-fill" style="width:${Math.min(100, a.weightPct)}%"></div></div>`;
 
+        const belowMinLeg = Number(a.allocationHype || 0) < 0.001;
+        const zapDisabled = !state.budgetValid || belowMinLeg;
+        const zapTitle = !state.budgetValid
+          ? "Enter a valid HYPE budget (min 0.01 HYPE)"
+          : belowMinLeg
+          ? "Below 0.001 HYPE per-composite minimum (Elysium gas is ~0.0004–0.0011 HYPE)"
+          : `Zap ${fmtHype(a.allocationHype, 3)} HYPE into ${a.symbol}`;
         const actionBtns = skipped
           ? `<span class="mono-sm muted">0%</span>`
           : `<button type="button" class="btn-zap-pill zap-in-trigger"
                 data-addr="${escHtml(a.address)}"
                 data-sym="${escHtml(a.symbol)}"
-                data-hype="${a.allocationHype}"${state.budgetValid ? "" : " disabled"}>Zap In</button>
+                data-hype="${a.allocationHype}"
+                title="${escHtml(zapTitle)}"${zapDisabled ? " disabled" : ""}>Zap In</button>
              <a href="${escHtml(a.montraUrl)}" target="_blank" rel="noopener noreferrer" class="btn-ghost-sm" title="Swap on official Montra Pool">Pool ↗</a>`;
 
         return `
@@ -1166,7 +1174,7 @@
     cardsEl.querySelectorAll(".zap-in-trigger").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (!state.budgetValid) return;
+        if (!state.budgetValid || Number(btn.dataset.hype || 0) < 0.001) return;
         triggerImpactSheen(btn);
         openSingleZapInDrawer(btn.dataset.addr, btn.dataset.sym, Number(btn.dataset.hype), null, true);
       });
@@ -1187,10 +1195,11 @@
       });
     });
 
+    const zapEligibleCount = plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001).length;
     if ($("batchSummaryLine")) {
       $("batchSummaryLine").textContent = `${activeCount} basket${activeCount === 1 ? "" : "s"} · ${fmtHype(plan.budgetHype, 2)} HYPE (${fmtUsd(plan.budgetUsd)})`;
     }
-    if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || activeCount === 0;
+    if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
 
     renderMixLoomDiagram(plan);
     updateWalletRebalanceRibbon();
@@ -1223,8 +1232,14 @@
         metricsEl.innerHTML = `<span><strong>${fmtHype(a.allocationHype, 3)} HYPE</strong> · ${fmtUsd(a.allocationUsd)}</span><span>${a.allocationHype <= 0 ? "—" : `≈ ${fmtUnits(a.estimatedShares)} sh`}</span>`;
       }
       const btn = card.querySelector(".zap-in-trigger");
-      if (btn) btn.dataset.hype = String(a.allocationHype);
+      if (btn) {
+        btn.dataset.hype = String(a.allocationHype);
+        btn.disabled = !state.budgetValid || Number(a.allocationHype || 0) < 0.001;
+      }
     });
+
+    const zapEligibleCount = plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001).length;
+    if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
 
     renderMixLoomDiagram(plan);
     renderBeforeAfterCard(plan);
@@ -1680,7 +1695,7 @@
         // Preserve already-completed ✓ steps if the wallet was locked/reconnected for the SAME account!
         const preserveProgress = state.txQueueDone.size > 0 && (!activeAccLower || sameQueueAccount);
         if (syncFromPlan && !preserveProgress && state.plan && Array.isArray(state.plan.allocations)) {
-          const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.0001);
+          const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001);
           if (updatedSteps.length) {
             state.txQueue = updatedSteps;
             state.txQueueIdx = 0;
@@ -1696,7 +1711,7 @@
         let rebalanceNote = null;
         if (syncFromPlan && ctx.fromPlan && state.plan && Array.isArray(state.plan.allocations)) {
           const match = state.plan.allocations.find((a) => a.symbol === ctx.symbol);
-          if (match && Number(match.allocationHype || 0) >= 0.0001) {
+          if (match && Number(match.allocationHype || 0) >= 0.001) {
             nextHype = Number(match.allocationHype);
           } else if (match && Number(match.allocationHype || 0) <= 0) {
             // Stay on the composite the user explicitly clicked — NEVER jump to another composite silently!
@@ -1764,7 +1779,7 @@
 
   async function openBatchZapQueue() {
     if (!state.budgetValid || !state.plan || !state.plan.allocations) return;
-    const steps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.0001);
+    const steps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001);
     if (!steps.length) return;
     state.txQueue = steps;
     state.txQueueIdx = 0;
@@ -1804,10 +1819,10 @@
     };
 
     const reqId = ++state.drawerRequestId;
-    if (!Number.isFinite(Number(hypeAmount)) || Number(hypeAmount) < 0.0001) {
-      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.0001 HYPE. Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
+    if (!Number.isFinite(Number(hypeAmount)) || Number(hypeAmount) < 0.001) {
+      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.001 HYPE (Elysium network gas is ~0.0004–0.0011 HYPE per zap). Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
       $("confirmTxBtn").disabled = true;
-      $("confirmTxBtn").textContent = "Minimum 0.0001 HYPE";
+      $("confirmTxBtn").textContent = "Minimum 0.001 HYPE";
       return;
     }
 
@@ -1906,6 +1921,24 @@
     }
 
     // 1. Visual Swap / Action Receipt Card (You Pay -> You Receive)
+    const estGasHype = tx.estGasCostHype !== null && tx.estGasCostHype !== undefined ? Number(tx.estGasCostHype) : null;
+    const estGasUsd =
+      tx.estGasCostUsd !== null && tx.estGasCostUsd !== undefined
+        ? Number(tx.estGasCostUsd)
+        : estGasHype !== null && hypeUsd > 0
+        ? estGasHype * hypeUsd
+        : null;
+    const gasPriceGwei = tx.gasPriceGwei !== null && tx.gasPriceGwei !== undefined ? Number(tx.gasPriceGwei) : null;
+    const gasRatioPct = tx.gasToValuePct !== null && tx.gasToValuePct !== undefined ? Number(tx.gasToValuePct) : null;
+    const isHighGas = gasRatioPct !== null && gasRatioPct >= 15;
+    const gasRowHtml =
+      estGasHype !== null && Number.isFinite(estGasHype)
+        ? `<div class="tx-gas-row${isHighGas ? " is-warn" : ""}">
+            <span>Est. network gas${gasPriceGwei ? ` (${gasPriceGwei.toFixed(2)} gwei)` : ""}</span>
+            <span><strong>~${fmtHype(estGasHype, 5)} HYPE</strong>${estGasUsd !== null ? ` (≈ ${fmtUsd(estGasUsd)})` : ""}${isHighGas ? ` · ${gasRatioPct.toFixed(0)}% of zap` : ""}</span>
+          </div>`
+        : "";
+
     let flowCardHtml = "";
     if (tx.action === "zapIn") {
       const simCost = Number(tx.simulatedCostHype ?? tx.estCostHype ?? 0);
@@ -1914,6 +1947,10 @@
       const deltaStr = Math.abs(deltaPct) >= 0.05 ? ` (${deltaPct > 0 ? "+" : ""}${deltaPct.toFixed(2)}% vs NAV)` : "";
       const sym = tx.symbol || "COMPOSITE";
       const recLine = tx.recipient ? `Shares → ${shortAddr(tx.recipient)}` : "Connect wallet to set recipient";
+      const capPctVal =
+        tx.effectiveCapPct !== null && tx.effectiveCapPct !== undefined
+          ? Number(tx.effectiveCapPct)
+          : Number(tx.slippageBps || 150) / 100;
       flowCardHtml = `
         <div class="tx-flow-card">
           <div class="tx-flow-slot">
@@ -1926,7 +1963,7 @@
               <span class="token-pill"><span class="token-dot dot-hype"></span>HYPE</span>
             </div>
             <div class="tx-slot-foot">
-              <span>Max cap <strong>${fmtHype(tx.valueHype, 3)} HYPE</strong> (${(Number(tx.slippageBps || 150) / 100).toFixed(1)}% slip)</span>
+              <span>Max cap <strong>${fmtHype(tx.valueHype, 4)} HYPE</strong> (+${capPctVal.toFixed(1)}% slip)</span>
               <span class="loom-text">Unspent auto-refunds</span>
             </div>
           </div>
@@ -1945,6 +1982,7 @@
               <span class="token-pill"><span class="token-dot ${dotClassFor(sym)}"></span>${escHtml(sym)}</span>
             </div>
           </div>
+          ${gasRowHtml}
         </div>`;
     } else if (tx.action === "redeem") {
       const outputs = tx.expectedOutputs || [];
@@ -1973,6 +2011,7 @@
               <span class="tag tag-safe">Incl. WHYPE</span>
             </div>
           </div>
+          ${gasRowHtml}
         </div>`;
     } else {
       const healthyCount = (tx.healthyBits || []).length;
@@ -1989,6 +2028,7 @@
             </div>
             <div class="tx-slot-foot"><span>${escHtml(tx.summary)}</span></div>
           </div>
+          ${gasRowHtml}
         </div>`;
     }
 
@@ -2523,8 +2563,8 @@
       clearTimeout(budgetTimer);
       const raw = String(e.target.value || "").trim();
       const val = parseFloat(raw);
-      if (!raw || !Number.isFinite(val) || val < 0.0001) {
-        setBudgetInvalidUI(!raw || val === 0 ? "Enter HYPE amount (min 0.0001)" : "Min budget: 0.0001 HYPE");
+      if (!raw || !Number.isFinite(val) || val < 0.01) {
+        setBudgetInvalidUI(!raw || val === 0 ? "Enter HYPE amount (min 0.01)" : "Min budget: 0.01 HYPE");
         return;
       }
       state.budgetValid = true;

@@ -127,17 +127,25 @@ def run_all() -> None:
     pf_err = tx_pf["simulation"].get("decodedError") or {}
     assert pf_err.get("code") == "PartialFill" and pf_err.get("insufficientLiquidity") is True, f"Expected PartialFill, got {pf_err}"
 
-    # Verify micro HYPE zap (0.001 HYPE) simulates cleanly + Expired (0xf80dbaea) & Short (0x994fecf5) decode cleanly
+    # Verify honest slippage cap (NO hidden +2% cushion!) + live gas cost + micro-zap gas warning + Expired/Short decoders
     from backend.rpc_engine import decode_revert_error
+    tx_small = eng.build_zap_in_tx(BEDROCK, None, hype_amount=0.01, slippage_bps=150)
+    assert tx_small["simulation"]["routeOk"] is True, f"0.01 HYPE zap failed: {tx_small['simulation']}"
+    assert 1.45 <= tx_small["effectiveCapPct"] <= 1.55, f"Slippage cap inflated! Got +{tx_small['effectiveCapPct']}%"
+    assert tx_small["estGasCostHype"] and tx_small["estGasCostHype"] > 0, "Missing estGasCostHype"
+    assert tx_small["estGasCostUsd"] and tx_small["estGasCostUsd"] > 0, "Missing estGasCostUsd"
+
     tx_micro = eng.build_zap_in_tx(BEDROCK, None, hype_amount=0.001, slippage_bps=150)
     assert tx_micro["simulation"]["routeOk"] is True, f"0.001 HYPE micro zap failed: {tx_micro['simulation']}"
+    assert tx_micro["gasToValuePct"] and tx_micro["gasToValuePct"] >= 15.0, f"Expected high gas ratio on 0.001 HYPE: {tx_micro['gasToValuePct']}"
+    assert any("gas" in w_msg.lower() for w_msg in tx_micro["warnings"]), f"Expected high-gas warning: {tx_micro['warnings']}"
     exp_dec = decode_revert_error({"message": "execution reverted", "data": "0xf80dbaea" + "0" * 64})
     assert exp_dec["code"] == "Expired", exp_dec
     short_dec = decode_revert_error({"message": "execution reverted", "data": "0x994fecf5" + hex(10**18)[2:].zfill(64) + hex(2 * 10**18)[2:].zfill(64)})
     assert short_dec["code"] == "Short" and "1.000000" in short_dec["message"], short_dec
     print(
-        f"[PASS] Pre-sign decoders & micro zap: COMPUTE 25 -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); "
-        f"200 -> PartialFill ({pf_err.get('legSymbol')}); Expired/Short decoded; 0.001 HYPE BEDROCK sim={tx_micro['simulatedCostHype']:.6f}"
+        f"[PASS] Honest cap, gas & decoders: 0.01 HYPE cap=+{tx_small['effectiveCapPct']:.2f}% (gas ~{tx_small['estGasCostHype']:.5f} HYPE / ${tx_small['estGasCostUsd']:.3f}); "
+        f"COMPUTE 25 -> Slipped ({tx_rev['simulation']['decodedError']['legSymbol']}); 200 -> PartialFill ({pf_err.get('legSymbol')}); Expired/Short OK"
     )
 
     # 8. Verify Failed Registry (0x0 Zap) is NEVER cached and ALWAYS rejected before signing/simulating
@@ -175,23 +183,23 @@ def run_all() -> None:
     tx_h = eng.build_harvest_tx(BEDROCK, sender_address=CREATOR_WALLET)
     assert tx_h["data"].startswith("0x" + SEL_HARVEST.hex())
     assert tx_h["simulation"]["routeOk"] is True
-    assert tx_h["gasLimit"] is not None
-    print(f"[PASS] Official Composite.harvest(safeMask={tx_h['safeMask']}) simulated (gas limit {tx_h['gasLimitDec']})")
+    assert tx_h["gasLimit"] is not None and tx_h["estGasCostHype"] > 0
+    print(f"[PASS] Official Composite.harvest(safeMask={tx_h['safeMask']}) simulated (gas ~{tx_h['estGasCostHype']:.5f} HYPE, limit {tx_h['gasLimitDec']})")
 
     tx_r = eng.build_redeem_tx(BEDROCK, CREATOR_WALLET, shares_pct=25.0, slippage_bps=100)
     assert tx_r["data"].startswith("0x" + SEL_REDEEM.hex())
     assert tx_r["simulation"]["ok"] is True
-    assert tx_r["gasLimit"] is not None
+    assert tx_r["gasLimit"] is not None and tx_r["estGasCostHype"] > 0
     assert tx_r["hasUnharvestedRewards"] is False, "BEDROCK has 0 live harvest delta -> must NOT show false harvest warning!"
     assert not any("Harvest before redeeming" in w_msg for w_msg in tx_r["warnings"])
-    print(f"[PASS] Official Composite.redeem(25%) simulated ({len(tx_r['expectedOutputs'])} legs, atomic harvest check honest: no false warning)")
+    print(f"[PASS] Official Composite.redeem(25%) simulated ({len(tx_r['expectedOutputs'])} legs, gas ~{tx_r['estGasCostHype']:.5f} HYPE, atomic harvest check honest)")
 
     tx_z = eng.build_zap_in_tx(BEDROCK, CREATOR_WALLET, hype_amount=1.0, slippage_bps=200)
     assert tx_z["data"].startswith("0x" + SEL_ZAP_IN.hex())
     assert tx_z["to"].lower() == reg["compositeZap"].lower()
     assert tx_z["recipient"].lower() == CREATOR_WALLET.lower()
-    assert tx_z["gasLimit"] is not None
-    print(f"[PASS] Official CompositeZapV3.zapIn bound to recipient ({(len(tx_z['data']) - 2)//2} bytes, sim={tx_z['simulatedCostHype']:.4f} HYPE)")
+    assert tx_z["gasLimit"] is not None and tx_z["estGasCostHype"] > 0
+    print(f"[PASS] Official CompositeZapV3.zapIn bound to recipient ({(len(tx_z['data']) - 2)//2} bytes, sim={tx_z['simulatedCostHype']:.4f} HYPE, cap=+{tx_z['effectiveCapPct']:.2f}%)")
 
     # 10. Verify Market Flow Feed, house lookalike detection, and canonical /c/ Montra URLs
     assert ov["flagships"][0]["montraUrl"].startswith("https://composites.montramarkets.xyz/c/")
@@ -207,7 +215,7 @@ def run_all() -> None:
     print(
         f"[PASS] Market Flow Feed: {fl['counts']['total']} events, {len(fl['lookalikeComposites'])} house lookalikes flagged"
     )
-    print("\nALL MONTRA LOOM v9 LIVE VERIFICATION TESTS PASSED.")
+    print("\nALL MONTRA LOOM v11 LIVE VERIFICATION TESTS PASSED.")
 
 
 if __name__ == "__main__":

@@ -498,6 +498,8 @@ class ElysiumRPC:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._registry_cache: tuple[float, dict[str, Any]] | None = None
+        self._registry_inflight: threading.Event | None = None
+        self._verified_composites: set[tuple[str, str]] = set()
 
     def call(self, method: str, params: list[Any]) -> Any:
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
@@ -526,8 +528,9 @@ class ElysiumRPC:
         leg_symbols: list[str] | None = None,
         decode_zap_spend: bool = False,
         require_sender_for_route: bool = False,
+        gas_price_wei: int | None = None,
     ) -> dict[str, Any]:
-        """Simulate transaction via live eth_call + eth_estimateGas and compute Montra 1.5x + 150k gas."""
+        """Simulate transaction via live eth_call + eth_estimateGas and compute Montra 1.5x + 150k gas + HYPE gas fee."""
         norm_to = normalize_address(to)
         if norm_to in BURN_SENTINEL_ADDRESSES:
             err_obj = {
@@ -545,6 +548,9 @@ class ElysiumRPC:
                 "estimatedGas": None,
                 "gasLimit": None,
                 "gasLimitDec": None,
+                "gasPriceWei": None,
+                "gasPriceGwei": None,
+                "estGasCostHype": None,
                 "spentPerLegWei": None,
                 "spentTotalHype": None,
                 "decodedError": err_obj,
@@ -564,44 +570,82 @@ class ElysiumRPC:
         est_gas: int | None = None
         decoded_err: dict[str, Any] | None = None
 
-        try:
-            res_hex = self.call("eth_call", [route_call, "latest"])
+        # Resolve gas price from argument or cached registry without extra roundtrip
+        resolved_gas_wei = gas_price_wei
+        if resolved_gas_wei is None:
+            with self._lock:
+                if self._registry_cache and self._registry_cache[1].get("gasPriceWei"):
+                    resolved_gas_wei = int(self._registry_cache[1]["gasPriceWei"])
+
+        # Batch initial eth_call + eth_estimateGas (+ optional sender eth_call & eth_gasPrice) in 1 RPC roundtrip!
+        batch_reqs: list[tuple[str, list[Any]]] = [
+            ("eth_call", [route_call, "latest"]),
+            ("eth_estimateGas", [route_call, "latest"]),
+        ]
+        sender_call_idx: int | None = None
+        if sender and not require_sender_for_route:
+            sender_call = dict(base_call)
+            sender_call["from"] = normalize_address(sender)
+            sender_call_idx = len(batch_reqs)
+            batch_reqs.append(("eth_call", [sender_call, "latest"]))
+        gas_price_idx: int | None = None
+        if resolved_gas_wei is None:
+            gas_price_idx = len(batch_reqs)
+            batch_reqs.append(("eth_gasPrice", []))
+
+        batch_items = self.batch(batch_reqs)
+        route_item = batch_items[0]
+        gas_item = batch_items[1]
+
+        if "error" in route_item and route_item["error"]:
+            decoded_err = decode_revert_error(route_item["error"], leg_symbols=leg_symbols)
+        else:
             route_ok = True
+            res_hex = route_item.get("result")
             if decode_zap_spend and res_hex and res_hex.startswith("0x") and len(res_hex) > 10:
                 spent_legs_wei = decode_uint256_array(bytes.fromhex(res_hex[2:]))
-        except ElysiumRPCError as exc:
-            decoded_err = decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
 
-        if route_ok:
+        if route_ok and "error" not in gas_item and gas_item.get("result"):
             try:
-                gas_hex = self.call("eth_estimateGas", [route_call, "latest"])
-                est_gas = int(gas_hex, 16)
-            except ElysiumRPCError:
+                est_gas = int(gas_item["result"], 16)
+            except (ValueError, TypeError):
                 est_gas = None
+
+        if gas_price_idx is not None and "error" not in batch_items[gas_price_idx] and batch_items[gas_price_idx].get("result"):
+            try:
+                resolved_gas_wei = int(batch_items[gas_price_idx]["result"], 16)
+            except (ValueError, TypeError):
+                resolved_gas_wei = None
 
         # Sender-specific eth_call preflight (required by Montra /docs/integrate)
         sender_ok = route_ok
         insufficient_funds = False
         sender_err: dict[str, Any] | None = None
-        if sender and not require_sender_for_route:
-            sender_call = dict(base_call)
-            sender_call["from"] = normalize_address(sender)
-            try:
-                self.call("eth_call", [sender_call, "latest"])
+        if sender_call_idx is not None:
+            s_item = batch_items[sender_call_idx]
+            if "error" in s_item and s_item["error"]:
+                sender_ok = False
+                sender_err = decode_revert_error(s_item["error"], leg_symbols=leg_symbols)
+                insufficient_funds = bool(sender_err.get("insufficientFunds"))
+            else:
                 sender_ok = True
                 if est_gas is None:
                     try:
+                        sender_call = dict(base_call)
+                        sender_call["from"] = normalize_address(sender)
                         est_gas = int(self.call("eth_estimateGas", [sender_call, "latest"]), 16)
                     except ElysiumRPCError:
                         pass
-            except ElysiumRPCError as exc:
-                sender_ok = False
-                sender_err = decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
-                insufficient_funds = bool(sender_err.get("insufficientFunds"))
         elif require_sender_for_route and decoded_err:
             insufficient_funds = bool(decoded_err.get("insufficientFunds"))
 
         rec_gas = montra_recommended_gas(est_gas) if est_gas else None
+        est_gas_cost_hype = (
+            round((est_gas * resolved_gas_wei) / 1e18, 6)
+            if (est_gas and resolved_gas_wei and resolved_gas_wei > 0)
+            else None
+        )
+        gas_price_gwei = round(resolved_gas_wei / 1e9, 4) if (resolved_gas_wei and resolved_gas_wei > 0) else None
         active_err = decoded_err if not route_ok else sender_err
         ok = bool(route_ok and sender_ok)
 
@@ -619,6 +663,9 @@ class ElysiumRPC:
             "estimatedGas": est_gas,
             "gasLimit": hex(rec_gas) if rec_gas else None,
             "gasLimitDec": rec_gas,
+            "gasPriceWei": resolved_gas_wei,
+            "gasPriceGwei": gas_price_gwei,
+            "estGasCostHype": est_gas_cost_hype,
             "spentPerLegWei": spent_legs_wei,
             "spentTotalHype": round(sum(spent_legs_wei) / 1e18, 6) if spent_legs_wei else None,
             "decodedError": active_err,
@@ -654,59 +701,80 @@ class ElysiumRPC:
     def get_verified_registry(self, force: bool = False) -> dict[str, Any]:
         """Verify Montra's live official contract addresses directly against pinned Registry 0xF1E2...2aa7."""
         now = time.monotonic()
+        leader_event: threading.Event | None = None
+        wait_event: threading.Event | None = None
         with self._lock:
             if not force and self._registry_cache and self._registry_cache[0] > now:
                 return self._registry_cache[1]
+            if not force and self._registry_inflight is not None:
+                wait_event = self._registry_inflight
+            else:
+                leader_event = threading.Event()
+                self._registry_inflight = leader_event
 
-        calls = [
-            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeFactory")),
-            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeZap")),
-            (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("poolManager")),
-        ]
-        batch_res = self.batch([
-            ("eth_blockNumber", []),
-            ("eth_gasPrice", []),
-            ("eth_call", [{"to": MULTICALL3_ADDRESS, "data": encode_aggregate3(calls)}, "latest"]),
-        ])
-        block_num = int(batch_res[0].get("result", "0x0"), 16)
-        gas_wei = int(batch_res[1].get("result", "0x0"), 16)
-        mc_res = decode_aggregate3_result(batch_res[2].get("result", "0x"))
-
-        def _extract_addr(idx: int) -> str:
-            if idx < len(mc_res) and mc_res[idx][0] and len(mc_res[idx][1]) >= 32:
-                return checksum_address("0x" + mc_res[idx][1][-20:].hex())
-            return ZERO_ADDRESS
-
-        factory = _extract_addr(0)
-        zap = _extract_addr(1)
-        pool_manager = _extract_addr(2)
-
-        verified_ok = (
-            factory.lower() not in BURN_SENTINEL_ADDRESSES
-            and zap.lower() not in BURN_SENTINEL_ADDRESSES
-            and pool_manager.lower() not in BURN_SENTINEL_ADDRESSES
-        )
-        verified = {
-            "chainId": ELYSIUM_CHAIN_ID,
-            "chainName": "Elysium Mainnet",
-            "rpcUrl": ELYSIUM_RPC_URL,
-            "explorerUrl": ELYSIUM_EXPLORER_URL,
-            "blockNumber": block_num,
-            "gasPriceGwei": round(gas_wei / 1e9, 4),
-            "registry": MONTRA_REGISTRY_ADDRESS,
-            "multicall3": MULTICALL3_ADDRESS,
-            "compositeFactory": factory,
-            "compositeZap": zap,
-            "poolManager": pool_manager,
-            "whype": WHYPE_ADDRESS,
-            "verifiedOnChain": verified_ok,
-            "checkedAt": int(time.time()),
-        }
-        # NEVER cache failed Registry resolutions!
-        if verified_ok:
+        if wait_event is not None:
+            wait_event.wait(timeout=self.timeout + 2.0)
             with self._lock:
-                self._registry_cache = (now + 30.0, verified)
-        return verified
+                if self._registry_cache and self._registry_cache[0] > time.monotonic():
+                    return self._registry_cache[1]
+
+        try:
+            calls = [
+                (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeFactory")),
+                (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("compositeZap")),
+                (MONTRA_REGISTRY_ADDRESS, True, encode_registry_get("poolManager")),
+            ]
+            batch_res = self.batch([
+                ("eth_blockNumber", []),
+                ("eth_gasPrice", []),
+                ("eth_call", [{"to": MULTICALL3_ADDRESS, "data": encode_aggregate3(calls)}, "latest"]),
+            ])
+            block_num = int(batch_res[0].get("result", "0x0"), 16)
+            gas_wei = int(batch_res[1].get("result", "0x0"), 16)
+            mc_res = decode_aggregate3_result(batch_res[2].get("result", "0x"))
+
+            def _extract_addr(idx: int) -> str:
+                if idx < len(mc_res) and mc_res[idx][0] and len(mc_res[idx][1]) >= 32:
+                    return checksum_address("0x" + mc_res[idx][1][-20:].hex())
+                return ZERO_ADDRESS
+
+            factory = _extract_addr(0)
+            zap = _extract_addr(1)
+            pool_manager = _extract_addr(2)
+
+            verified_ok = (
+                factory.lower() not in BURN_SENTINEL_ADDRESSES
+                and zap.lower() not in BURN_SENTINEL_ADDRESSES
+                and pool_manager.lower() not in BURN_SENTINEL_ADDRESSES
+            )
+            verified = {
+                "chainId": ELYSIUM_CHAIN_ID,
+                "chainName": "Elysium Mainnet",
+                "rpcUrl": ELYSIUM_RPC_URL,
+                "explorerUrl": ELYSIUM_EXPLORER_URL,
+                "blockNumber": block_num,
+                "gasPriceWei": gas_wei,
+                "gasPriceGwei": round(gas_wei / 1e9, 4),
+                "registry": MONTRA_REGISTRY_ADDRESS,
+                "multicall3": MULTICALL3_ADDRESS,
+                "compositeFactory": factory,
+                "compositeZap": zap,
+                "poolManager": pool_manager,
+                "whype": WHYPE_ADDRESS,
+                "verifiedOnChain": verified_ok,
+                "checkedAt": int(time.time()),
+            }
+            # NEVER cache failed Registry resolutions!
+            if verified_ok:
+                with self._lock:
+                    self._registry_cache = (time.monotonic() + 30.0, verified)
+            return verified
+        finally:
+            if leader_event is not None:
+                with self._lock:
+                    if self._registry_inflight is leader_event:
+                        self._registry_inflight = None
+                leader_event.set()
 
     def scan_wallet_composites(self, wallet: str, composite_addresses: list[str]) -> dict[str, Any]:
         """Scan native HYPE + all Montra composite balances + live on-chain previewRedeem in 2 fast RPC calls."""
@@ -831,9 +899,18 @@ class ElysiumRPC:
         norm_factory = normalize_address(factory)
         if norm_factory in BURN_SENTINEL_ADDRESSES:
             return False
+        norm_comp = normalize_address(composite)
+        key = (norm_factory, norm_comp)
+        with self._lock:
+            if key in self._verified_composites:
+                return True
         res = self.call(
             "eth_call",
-            [{"to": norm_factory, "data": "0x" + encode_is_composite(composite).hex()}, "latest"],
+            [{"to": norm_factory, "data": "0x" + encode_is_composite(norm_comp).hex()}, "latest"],
         )
         raw = bytes.fromhex(res[2:] if res and res.startswith("0x") else "")
-        return bool(len(raw) >= 32 and int.from_bytes(raw[:32], "big") != 0)
+        ok = bool(len(raw) >= 32 and int.from_bytes(raw[:32], "big") != 0)
+        if ok:
+            with self._lock:
+                self._verified_composites.add(key)
+        return ok

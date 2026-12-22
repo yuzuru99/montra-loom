@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -334,24 +335,33 @@ class LoomEngine:
         wallet_baskets: dict[str, list[str]] = defaultdict(list)
         wallet_tags: dict[str, str] = {}
 
-        for c in flagships:
+        def _fetch_holders(comp: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
             try:
-                res = self.client.get_holders(c["address"], limit=20)
+                res = self.client.get_holders(comp["address"], limit=20)
                 items = res.get("holders") if isinstance(res, dict) else res
-                for row in (items or []):
-                    addr = (row.get("address") or "").lower()
-                    if not addr or addr in excluded:
-                        continue
-                    pct = _safe_float(row.get("sharePct") or row.get("pct"))
-                    bal_raw = _safe_float(row.get("shares") or row.get("balance"))
-                    if pct <= 0 and bal_raw <= 0 and not row.get("label"):
-                        continue
-                    if c["symbol"] not in wallet_baskets[addr]:
-                        wallet_baskets[addr].append(c["symbol"])
-                    if row.get("label") and addr not in wallet_tags:
-                        wallet_tags[addr] = str(row["label"])
+                return comp["symbol"], list(items or [])
             except Exception:
-                continue
+                return comp["symbol"], []
+
+        if flagships:
+            with ThreadPoolExecutor(max_workers=min(6, len(flagships))) as pool:
+                holder_batches = list(pool.map(_fetch_holders, flagships))
+        else:
+            holder_batches = []
+
+        for sym, items in holder_batches:
+            for row in items:
+                addr = (row.get("address") or "").lower()
+                if not addr or addr in excluded:
+                    continue
+                pct = _safe_float(row.get("sharePct") or row.get("pct"))
+                bal_raw = _safe_float(row.get("shares") or row.get("balance"))
+                if pct <= 0 and bal_raw <= 0 and not row.get("label"):
+                    continue
+                if sym not in wallet_baskets[addr]:
+                    wallet_baskets[addr].append(sym)
+                if row.get("label") and addr not in wallet_tags:
+                    wallet_tags[addr] = str(row["label"])
 
         ranked = sorted(
             wallet_baskets.items(),
@@ -379,8 +389,12 @@ class LoomEngine:
 
     def get_overview(self) -> dict[str, Any]:
         """Default unconnected landing data: real live flagships, structural overlap, market hours & registry."""
-        composites = self.client.list_all_composites(show="all")
-        registry = self.rpc.get_verified_registry()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_comps = pool.submit(self.client.list_all_composites, "all")
+            f_reg = pool.submit(self.rpc.get_verified_registry)
+            composites = f_comps.result()
+            registry = f_reg.result()
+
         collisions = _symbol_collision_map(composites)
         hype_usd = _compute_hype_usd(composites)
         market_hours = get_us_market_status()
@@ -415,7 +429,7 @@ class LoomEngine:
         equal_weights = {s["symbol"]: 1.0 / len(flagships) for s in flagships} if flagships else {}
         equal_baseline = _compute_exposure_metrics(equal_weights, flagship_by_sym, total_usd=1000.0)
 
-        # Stats across entire 45-composite ecosystem
+        # Stats across entire composite ecosystem
         total_held_usd = sum(s["heldUsd"] for s in summaries)
         flagship_held_usd = sum(s["heldUsd"] for s in flagships)
         stranded_list = [s for s in summaries if s["strandedCount"] > 0]
@@ -448,8 +462,12 @@ class LoomEngine:
     def analyze_wallet(self, wallet_address: str) -> dict[str, Any]:
         """Real on-chain Multicall3 + previewRedeem look-through portfolio & overlap X-Ray."""
         norm_wallet = normalize_address(wallet_address)
-        composites = self.client.list_all_composites(show="all")
-        registry = self.rpc.get_verified_registry()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_comps = pool.submit(self.client.list_all_composites, "all")
+            f_reg = pool.submit(self.rpc.get_verified_registry)
+            composites = f_comps.result()
+            registry = f_reg.result()
+
         collisions = _symbol_collision_map(composites)
         hype_usd = _compute_hype_usd(composites)
         market_hours = get_us_market_status()
@@ -464,11 +482,42 @@ class LoomEngine:
         total_rewards_usd = 0.0
         warnings: list[dict[str, str]] = []
 
-        for comp_addr, chain_data in scan["holdings"].items():
-            meta = by_addr.get(comp_addr)
-            if not meta:
-                continue
-            detail = self.client.get_composite(comp_addr)
+        held_entries = [(addr, data) for addr, data in scan["holdings"].items() if addr in by_addr]
+
+        def _enrich_position(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+            comp_addr, chain_data = item
+            bal_wei = chain_data["balanceWei"]
+            claim_mask = int(chain_data.get("claimMask") or 0)
+
+            def _harvest_info() -> tuple[dict[str, Any], dict[str, Any]]:
+                if claim_mask <= 0:
+                    return (
+                        {"claimMask": 0, "safeMask": 0, "healthyBits": [], "revertingBits": []},
+                        {"hasClaimableRewards": False, "safeMask": 0, "deltasWei": []},
+                    )
+                hc = self.rpc.check_harvest_bits(comp_addr, claim_mask)
+                hd = (
+                    self.rpc.check_unharvested_rewards(comp_addr, bal_wei, claim_mask, safe_mask=hc["safeMask"])
+                    if hc["safeMask"] > 0
+                    else {"hasClaimableRewards": False, "safeMask": 0, "deltasWei": []}
+                )
+                return hc, hd
+
+            with ThreadPoolExecutor(max_workers=2) as subpool:
+                f_detail = subpool.submit(self.client.get_composite, comp_addr)
+                f_harv = subpool.submit(_harvest_info)
+                detail = f_detail.result()
+                hc, hd = f_harv.result()
+            return comp_addr, chain_data, detail, hc, hd
+
+        if held_entries:
+            with ThreadPoolExecutor(max_workers=min(8, len(held_entries))) as pool:
+                enriched_positions = list(pool.map(_enrich_position, held_entries))
+        else:
+            enriched_positions = []
+
+        for comp_addr, chain_data, detail, harvest_check, harvest_delta in enriched_positions:
+            meta = by_addr[comp_addr]
             summary = _summarize_composite(meta, collisions)
 
             bal_wei = chain_data["balanceWei"]
@@ -527,18 +576,7 @@ class LoomEngine:
             pos_rewards_usd = summary["rewardsInsideUsd"] * shares
             total_rewards_usd += pos_rewards_usd
 
-            # Check harvest safety + whether harvest actually yields positive rewards right now
             claim_mask = int(chain_data.get("claimMask") or 0)
-            harvest_check = (
-                self.rpc.check_harvest_bits(comp_addr, claim_mask)
-                if claim_mask > 0
-                else {"claimMask": 0, "safeMask": 0, "healthyBits": [], "revertingBits": []}
-            )
-            harvest_delta = (
-                self.rpc.check_unharvested_rewards(comp_addr, bal_wei, claim_mask, safe_mask=harvest_check["safeMask"])
-                if harvest_check["safeMask"] > 0
-                else {"hasClaimableRewards": False, "safeMask": 0, "deltasWei": []}
-            )
 
             # Accumulate true underlying across all positions
             for leg in leg_breakdowns:
@@ -695,11 +733,14 @@ class LoomEngine:
         slippage_bps: int = 150,
     ) -> dict[str, Any]:
         """Compute overlap-aware HYPE split across Montra's verified liquid flagships."""
-        budget_hype = max(0.0001, min(100000.0, float(budget_hype)))
+        budget_hype = max(0.01, min(100000.0, float(budget_hype)))
         slippage_bps = max(25, min(1000, int(slippage_bps)))
 
-        composites = self.client.list_all_composites(show="all")
-        registry = self.rpc.get_verified_registry()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_comps = pool.submit(self.client.list_all_composites, "all")
+            f_reg = pool.submit(self.rpc.get_verified_registry)
+            composites = f_comps.result()
+            registry = f_reg.result()
         collisions = _symbol_collision_map(composites)
         hype_usd = _compute_hype_usd(composites)
         market_hours = get_us_market_status()
@@ -1021,10 +1062,13 @@ class LoomEngine:
         """Build verified Composite.harvest(safeMask) calldata with per-bit revert protection & live simulation."""
         registry = self._require_verified_registry()
         norm = normalize_address(composite_address)
-        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm):
-            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_valid = pool.submit(self.rpc.verify_is_composite, registry["compositeFactory"], norm)
+            f_detail = pool.submit(self.client.get_composite, norm)
+            if not f_valid.result():
+                raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+            detail = f_detail.result()
 
-        detail = self.client.get_composite(norm)
         claim_mask = int(detail.get("claimMask") or 0)
         if claim_mask == 0:
             raise ValueError(f"{detail.get('symbol', 'This composite')} has no claimable launch reward legs (claimMask = 0).")
@@ -1041,7 +1085,13 @@ class LoomEngine:
             value_wei=0,
             sender=norm_sender,
             require_sender_for_route=False,
+            gas_price_wei=registry.get("gasPriceWei"),
         )
+        val_info = detail.get("value") or {}
+        hype_usd = (_safe_float(val_info.get("usd")) / _safe_float(val_info.get("hype"))) if _safe_float(val_info.get("hype")) > 0 else 0.0
+        est_gas_hype = sim.get("estGasCostHype")
+        est_gas_usd = round(est_gas_hype * hype_usd, 4) if (est_gas_hype is not None and hype_usd > 0) else None
+
         return {
             "action": "harvest",
             "signable": bool(norm_sender and sim["ok"]),
@@ -1056,6 +1106,9 @@ class LoomEngine:
             "estimatedGas": sim["estimatedGas"],
             "gasLimit": sim["gasLimit"],
             "gasLimitDec": sim["gasLimitDec"],
+            "gasPriceGwei": sim.get("gasPriceGwei") or registry.get("gasPriceGwei"),
+            "estGasCostHype": est_gas_hype,
+            "estGasCostUsd": est_gas_usd,
             "simulation": sim,
             "verifiedContract": True,
             "contractLabel": f"Official Montra Composite ({detail.get('symbol')})",
@@ -1086,13 +1139,19 @@ class LoomEngine:
         norm_wallet = normalize_address(wallet_address)
         if norm_wallet in BURN_SENTINEL_ADDRESSES:
             raise ValueError("Cannot redeem to a burn or zero address.")
-        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
-            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
 
         shares_pct = max(1.0, min(100.0, float(shares_pct)))
         slippage_bps = max(10, min(1000, int(slippage_bps)))
 
-        scan = self.rpc.scan_wallet_composites(norm_wallet, [norm_comp])
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_valid = pool.submit(self.rpc.verify_is_composite, registry["compositeFactory"], norm_comp)
+            f_scan = pool.submit(self.rpc.scan_wallet_composites, norm_wallet, [norm_comp])
+            f_detail = pool.submit(self.client.get_composite, norm_comp)
+            if not f_valid.result():
+                raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+            scan = f_scan.result()
+            detail = f_detail.result()
+
         holding = scan["holdings"].get(norm_comp)
         if not holding or holding["balanceWei"] <= 0:
             raise ValueError("Wallet holds 0 shares of this composite on Elysium Mainnet.")
@@ -1115,7 +1174,6 @@ class LoomEngine:
         min_out = [int((amt * (10000 - slippage_bps)) // 10000) for amt in expected_amounts]
         calldata = encode_redeem(shares_wei, norm_wallet, 0, min_out)
 
-        detail = self.client.get_composite(norm_comp)
         rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
         human_outputs = []
         for asset_addr, exp_amt, min_amt in zip(assets, expected_amounts, min_out):
@@ -1130,22 +1188,32 @@ class LoomEngine:
                 "usd": round((exp_amt / (10**dec)) * _safe_float(rec.get("usd")), 2),
             })
 
-        # Simulate redeem directly on behalf of norm_wallet (per Montra /docs/integrate)
-        sim = self.rpc.simulate_tx(
-            to=norm_comp,
-            data=calldata,
-            value_wei=0,
-            sender=norm_wallet,
-            require_sender_for_route=True,
-        )
+        claim_mask = int(detail.get("claimMask") or 0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sim = pool.submit(
+                self.rpc.simulate_tx,
+                norm_comp,
+                calldata,
+                0,
+                norm_wallet,
+                None,
+                False,
+                True,
+                registry.get("gasPriceWei"),
+            )
+            f_harv = pool.submit(self.rpc.check_unharvested_rewards, norm_comp, shares_wei, claim_mask)
+            sim = f_sim.result()
+            harvest_delta = f_harv.result()
 
-        # Atomically compare previewRedeem BEFORE vs AFTER harvest(safeMask) so we NEVER show false harvest warnings!
         rewards_inside = detail.get("rewardsInside") or []
         rewards_usd = round(sum(_safe_float(r.get("usd")) for r in rewards_inside), 4)
-        claim_mask = int(detail.get("claimMask") or 0)
-        harvest_delta = self.rpc.check_unharvested_rewards(norm_comp, shares_wei, claim_mask)
         has_unharvested = bool(harvest_delta["hasClaimableRewards"])
         can_harvest_first = bool(has_unharvested and harvest_delta["safeMask"] > 0)
+
+        val_info = detail.get("value") or {}
+        hype_usd = (_safe_float(val_info.get("usd")) / _safe_float(val_info.get("hype"))) if _safe_float(val_info.get("hype")) > 0 else 0.0
+        est_gas_hype = sim.get("estGasCostHype")
+        est_gas_usd = round(est_gas_hype * hype_usd, 4) if (est_gas_hype is not None and hype_usd > 0) else None
 
         warnings: list[str] = []
         if has_unharvested:
@@ -1172,6 +1240,9 @@ class LoomEngine:
             "estimatedGas": sim["estimatedGas"],
             "gasLimit": sim["gasLimit"],
             "gasLimitDec": sim["gasLimitDec"],
+            "gasPriceGwei": sim.get("gasPriceGwei") or registry.get("gasPriceGwei"),
+            "estGasCostHype": est_gas_hype,
+            "estGasCostUsd": est_gas_usd,
             "simulation": sim,
             "hasUnharvestedRewards": has_unharvested,
             "canHarvestFirst": can_harvest_first,
@@ -1198,8 +1269,6 @@ class LoomEngine:
         """Build & live-simulate verified CompositeZapV3.zapIn(Buy). Preview mode never returns signable calldata."""
         registry = self._require_verified_registry()
         norm_comp = normalize_address(composite_address)
-        if not self.rpc.verify_is_composite(registry["compositeFactory"], norm_comp):
-            raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
 
         is_preview = recipient_address is None or not str(recipient_address).strip()
         if is_preview:
@@ -1211,26 +1280,58 @@ class LoomEngine:
                 raise ValueError("Refusing to build Zap calldata for a zero or burn recipient address. Connect a real wallet.")
             norm_sender = normalize_address(sender_address) if sender_address else norm_to
 
-        hype_amount = max(0.0001, min(50000.0, float(hype_amount)))
+        hype_amount = max(0.001, min(50000.0, float(hype_amount)))
         slippage_bps = max(50, min(1000, int(slippage_bps)))
 
-        detail = self.client.get_composite(norm_comp)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_valid = pool.submit(self.rpc.verify_is_composite, registry["compositeFactory"], norm_comp)
+            f_detail = pool.submit(self.client.get_composite, norm_comp)
+            f_assets = pool.submit(self.rpc.aggregate3, [(norm_comp, False, SEL_ASSETS)])
+            if not f_valid.result():
+                raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+            detail = f_detail.result()
+            mc = f_assets.result()
+
         if detail.get("inKindOnly"):
             raise ValueError(f"{detail.get('symbol')} is in-kind only and cannot be zapped with HYPE.")
 
-        nav_hype = _safe_float((detail.get("value") or {}).get("hype"))
+        val_info = detail.get("value") or {}
+        nav_hype = _safe_float(val_info.get("hype"))
+        nav_usd = _safe_float(val_info.get("usd"))
+        hype_usd = (nav_usd / nav_hype) if (nav_usd > 0 and nav_hype > 0) else 0.0
         if nav_hype <= 0:
             raise ValueError("Composite NAV in HYPE is unavailable.")
 
         # Read exact on-chain assets() order so routes[i] and maxSpend[i] align 100% with contract
-        mc = self.rpc.aggregate3([(norm_comp, False, SEL_ASSETS)])
         onchain_assets = [a.lower() for a in decode_address_array(mc[0][1])]
         rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
         leg_weight_map = {l["address"].lower(): _safe_float(l.get("weightBps")) / 10000.0 for l in (detail.get("legs") or [])}
 
-        # Target shares so total expected spend ~ hype_amount; msg.value includes exact user slippage cap
+        # Target shares so total expected spend ~ hype_amount; msg.value matches user's exact slippage bps
         target_shares = hype_amount / nav_hype
         shares_wei = max(10**10, int(target_shares * 1e18))
+
+        # Direct 1:1 HYPE->WHYPE wraps have 0% AMM slippage; focus the user's slippage budget onto actual Uniswap v4 swap legs
+        # so total msg.value matches user's exact slippage_bps with ZERO hidden inflation!
+        wrap_buffer = 0.0005  # 0.05% tiny rounding margin for direct WHYPE wrap
+        wrap_weight_sum = sum(
+            leg_weight_map.get(a, 1.0 / max(1, len(onchain_assets)))
+            for a in onchain_assets
+            if a == WHYPE_ADDRESS.lower()
+        )
+        swap_weight_sum = sum(
+            leg_weight_map.get(a, 1.0 / max(1, len(onchain_assets)))
+            for a in onchain_assets
+            if a != WHYPE_ADDRESS.lower()
+        )
+        total_slip_frac = slippage_bps / 10000.0
+        if swap_weight_sum > 1e-6:
+            swap_leg_slip = max(
+                total_slip_frac,
+                (total_slip_frac - wrap_weight_sum * wrap_buffer) / swap_weight_sum,
+            )
+        else:
+            swap_leg_slip = total_slip_frac
 
         routes: list[list[dict[str, Any]]] = []
         max_spend: list[int] = []
@@ -1243,9 +1344,9 @@ class LoomEngine:
                 raise ValueError(f"Missing route metadata for leg {asset_addr}.")
             w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
             leg_est_hype = hype_amount * w_frac
-            # Per-leg maxSpend applies user's exact slippage buffer + tiny proportional rounding cushion (capped at 0.001 HYPE)
-            cushion_wei = min(10**15, max(10**13, int(leg_est_hype * 1e18 * 0.02)))
-            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + slippage_bps / 10000.0) * 1e18)) + cushion_wei
+            leg_slip = wrap_buffer if asset_addr == WHYPE_ADDRESS.lower() else swap_leg_slip
+            # Exact slippage cap + 1e11 wei (0.0000001 HYPE) integer-rounding dust — NO hidden +2% inflation!
+            leg_max_wei = int(math.ceil(leg_est_hype * (1.0 + leg_slip) * 1e18)) + 10**11
             max_spend.append(leg_max_wei)
             leg_sym = rec.get("symbol") or asset_addr[:8]
             leg_symbols.append(leg_sym)
@@ -1279,6 +1380,7 @@ class LoomEngine:
             })
 
         total_value_wei = sum(max_spend)
+        effective_cap_pct = round(((total_value_wei / (hype_amount * 1e18)) - 1.0) * 100.0, 2)
         now_ts = int(time.time())
         deadline = now_ts + 600  # 10 minutes
         calldata = encode_zap_in(
@@ -1299,6 +1401,7 @@ class LoomEngine:
             leg_symbols=leg_symbols,
             decode_zap_spend=True,
             require_sender_for_route=False,
+            gas_price_wei=registry.get("gasPriceWei"),
         )
 
         spent_legs = sim.get("spentPerLegWei") or []
@@ -1308,6 +1411,14 @@ class LoomEngine:
 
         simulated_cost_hype = sim.get("spentTotalHype")
         display_cost_hype = round(simulated_cost_hype, 6) if simulated_cost_hype is not None else round(hype_amount, 6)
+        est_gas_hype = sim.get("estGasCostHype")
+        est_gas_usd = round(est_gas_hype * hype_usd, 4) if (est_gas_hype is not None and hype_usd > 0) else None
+        gas_to_value_pct = (
+            round((est_gas_hype / display_cost_hype) * 100.0, 1)
+            if (est_gas_hype is not None and display_cost_hype > 0)
+            else None
+        )
+
         market_hours = get_us_market_status()
         has_eq = any(is_equity_symbol(r["symbol"]) for r in route_summary)
 
@@ -1316,6 +1427,16 @@ class LoomEngine:
             warnings.append(
                 f"Unspent HYPE above actual leg execution cost is automatically refunded by CompositeZapV3 to {checksum_address(norm_to)[:10]}…."
             )
+        if est_gas_hype is not None and display_cost_hype > 0:
+            gas_usd_str = f" (≈ ${est_gas_usd:.3f})" if est_gas_usd is not None else ""
+            if est_gas_hype >= display_cost_hype:
+                warnings.append(
+                    f"Gas exceeds zap value: estimated network gas (~{est_gas_hype:.5f} HYPE{gas_usd_str}) is larger than this {display_cost_hype:.4f} HYPE zap. Consider a larger allocation."
+                )
+            elif gas_to_value_pct is not None and gas_to_value_pct >= 15.0:
+                warnings.append(
+                    f"High gas overhead: estimated network gas (~{est_gas_hype:.5f} HYPE{gas_usd_str}) is ~{gas_to_value_pct:.0f}% of this zap size. Consider a larger allocation."
+                )
         if has_eq and not market_hours["isRegularOpen"]:
             warnings.append(f"{market_hours['label']}: consider using >= 2.5% slippage buffer or waiting for regular US market hours.")
 
@@ -1339,6 +1460,10 @@ class LoomEngine:
             "estimatedGas": sim["estimatedGas"],
             "gasLimit": sim["gasLimit"],
             "gasLimitDec": sim["gasLimitDec"],
+            "gasPriceGwei": sim.get("gasPriceGwei") or registry.get("gasPriceGwei"),
+            "estGasCostHype": est_gas_hype,
+            "estGasCostUsd": est_gas_usd,
+            "gasToValuePct": gas_to_value_pct,
             "simulation": sim,
             "verifiedContract": True,
             "contractLabel": "Official Montra CompositeZapV3",
@@ -1348,6 +1473,7 @@ class LoomEngine:
             "shares": round(shares_wei / 1e18, 6),
             "sharesWei": str(shares_wei),
             "slippageBps": slippage_bps,
+            "effectiveCapPct": effective_cap_pct,
             "deadline": deadline,
             "legs": route_summary,
             "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (sim. {display_cost_hype:.4f} HYPE, max cap {total_value_wei / 1e18:.4f} HYPE).",

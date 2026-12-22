@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,34 @@ from .rpc_engine import ElysiumRPC, ElysiumRPCError, is_valid_address
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT_DIR / "web"
 
+client = MontraClient()
+rpc = ElysiumRPC()
+engine = LoomEngine(client=client, rpc=rpc)
+
+
+async def _prewarm_caches() -> None:
+    """Warm overview + registry caches on container startup to slash first-visit latency."""
+    try:
+        await asyncio.to_thread(engine.get_overview)
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    warm_task = asyncio.create_task(_prewarm_caches())
+    try:
+        yield
+    finally:
+        if not warm_task.done():
+            warm_task.cancel()
+
+
 app = FastAPI(
     title="Montra Loom",
     description="Multi-composite look-through portfolio X-Ray, anti-overlap HYPE mix planner, and verified official-contract execution on Elysium Mainnet.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -40,13 +65,9 @@ async def add_cache_control(request, call_next):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
-client = MontraClient()
-rpc = ElysiumRPC()
-engine = LoomEngine(client=client, rpc=rpc)
-
 
 class MixPlanRequest(BaseModel):
-    budgetHype: float = Field(default=10.0, ge=0.0001, le=100000.0)
+    budgetHype: float = Field(default=10.0, ge=0.01, le=100000.0)
     mode: str = Field(default="anti_overlap")
     customWeights: dict[str, float] | None = None
     walletAddress: str | None = None
@@ -69,7 +90,7 @@ class ZapInTxRequest(BaseModel):
     compositeAddress: str
     recipientAddress: str | None = None
     senderAddress: str | None = None
-    hypeAmount: float = Field(ge=0.0001, le=50000.0)
+    hypeAmount: float = Field(ge=0.001, le=50000.0)
     slippageBps: int = Field(default=150, ge=50, le=1000)
 
 
