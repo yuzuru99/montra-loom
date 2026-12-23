@@ -468,7 +468,15 @@ def decode_aggregate3_result(hex_result: str) -> list[tuple[bool, bytes]]:
 
 def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str] | None = None) -> dict[str, Any]:
     """Decode Montra CompositeZapV3 / EVM revert payloads into clear user-facing diagnostics."""
-    err = rpc_error or {}
+    if not rpc_error:
+        # No JSON-RPC error object at all: network failure or HTTP 429, not a contract revert.
+        return {
+            "code": "RpcUnavailable",
+            "insufficientFunds": False,
+            "insufficientLiquidity": False,
+            "message": "Elysium RPC is busy or unreachable. Nothing was sent. Try again in a few seconds.",
+        }
+    err = rpc_error
     raw_msg = str(err.get("message") or "Execution reverted on Elysium.")
     data_hex = str(err.get("data") or "")
 

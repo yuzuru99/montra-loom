@@ -1201,7 +1201,7 @@
       $("batchSummaryLine").textContent = `${activeCount} basket${activeCount === 1 ? "" : "s"} · ${fmtHype(plan.budgetHype, 2)} HYPE (${fmtUsd(plan.budgetUsd)})`;
     }
     if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
-    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? "Zap full split (1 tx)" : "Zap basket";
+    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? `Zap full split (${state.batchExecMode === "sequential" ? zapEligibleCount : 1} tx)` : "Zap basket";
 
     renderMixLoomDiagram(plan);
     updateWalletRebalanceRibbon();
@@ -1242,7 +1242,7 @@
 
     const zapEligibleCount = plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001).length;
     if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
-    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? "Zap full split (1 tx)" : "Zap basket";
+    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? `Zap full split (${state.batchExecMode === "sequential" ? zapEligibleCount : 1} tx)` : "Zap basket";
 
     renderMixLoomDiagram(plan);
     renderBeforeAfterCard(plan);
@@ -1690,10 +1690,16 @@
     state.txQueueAccount = null;
   }
 
+  function txLocked() {
+    return state.txSubmitting || Boolean(state.drawerContext && state.drawerContext.sent);
+  }
+
   async function rebuildOpenDrawerForActiveAccount(options = {}) {
     const { syncFromPlan = false } = options;
-    if (!isDrawerOpen() || !state.drawerContext) return;
+    if (!isDrawerOpen() || !state.drawerContext) return false;
     const ctx = state.drawerContext;
+    // Already handed to the wallet / broadcast: never re-arm the same purchase after a lock, unlock or account event.
+    if (ctx.sent) return false;
     if (ctx.action === "zapBatch") {
       let nextSteps = ctx.steps || [];
       if (syncFromPlan && state.plan && Array.isArray(state.plan.allocations)) {
@@ -1773,7 +1779,7 @@
     if (!tray) return;
     tray.querySelectorAll("[data-bmode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (state.txSubmitting) return;
+        if (txLocked()) return;
         const nextMode = btn.dataset.bmode;
         if (nextMode === state.batchExecMode) return;
         state.batchExecMode = nextMode;
@@ -2036,6 +2042,8 @@
         ? "Insufficient pool liquidity (PartialFill)"
         : isExtremeImpact
         ? "Extreme pool impact — signing blocked"
+        : (sim.decodedError || {}).code === "RpcUnavailable"
+        ? "Live quote unavailable"
         : "Simulation reverted on Elysium";
       simBannerHtml = `
         <div class="tx-sim-banner is-err" role="alert">
@@ -2469,7 +2477,7 @@
     // Bind interactive controls inside modal
     $("txDrawerBody").querySelectorAll(".retry-slip-btn").forEach((b) => {
       b.addEventListener("click", () => {
-        if (state.txSubmitting) return;
+        if (txLocked()) return;
         const bps = Number(b.dataset.bps);
         if (!Number.isFinite(bps) || !state.drawerContext) return;
         const ctx = state.drawerContext;
@@ -2613,7 +2621,7 @@
       renderDrawerPayload(tx, pctBar);
       document.querySelectorAll("#redeemPctPills button").forEach((b) => {
         b.addEventListener("click", () => {
-          if (state.txSubmitting) return;
+          if (txLocked()) return;
           openRedeemDrawer(compositeAddr, symbol, walletAddr, Number(b.dataset.rpct));
         });
       });
@@ -2678,13 +2686,13 @@
       renderDrawerPayload(tx, `${stepBannerHtml}${controlsHtml}`);
       document.querySelectorAll("#zapOutPctPills button").forEach((b) => {
         b.addEventListener("click", () => {
-          if (state.txSubmitting) return;
+          if (txLocked()) return;
           openZapOutDrawer(compositeAddr, symbol, walletAddr, Number(b.dataset.zpct), usedSlippage);
         });
       });
       document.querySelectorAll("#zapOutSlipPills button").forEach((b) => {
         b.addEventListener("click", () => {
-          if (state.txSubmitting) return;
+          if (txLocked()) return;
           openZapOutDrawer(compositeAddr, symbol, walletAddr, sharesPct, Number(b.dataset.zslip));
         });
       });
@@ -2827,6 +2835,8 @@
     $("txDrawerStatus").textContent = "Running just-in-time Elysium simulation before signing…";
     const stepIdxAtSubmit = state.txQueueIdx;
     const reqIdAtSubmit = state.drawerRequestId;
+    const ctxAtSubmit = state.drawerContext || {};
+    let broadcasted = false;
 
     try {
       await ensureElysiumNetwork(eth);
@@ -2862,10 +2872,12 @@
       };
       if (freshGasLimit) txParams.gas = freshGasLimit;
 
+      ctxAtSubmit.sent = true;
       const txHash = await eth.request({
         method: "eth_sendTransaction",
         params: [txParams],
       });
+      broadcasted = true;
 
       const txLink = `<a href="https://elysium.kinetiq.xyz/explorer/tx/${escHtml(txHash)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;color:#45e3b0;">View on Elysium Explorer ↗</a>`;
       btn.textContent = "Confirming on-chain…";
@@ -2881,13 +2893,15 @@
       if (receipt && receipt.status === "0x1") {
         btn.disabled = true;
         state.txSubmitting = false;
+        const nowAcc = state.connectedWallet ? state.connectedWallet.toLowerCase() : null;
+        const switchedAcc = Boolean(nowAcc && nowAcc !== liveAcc.toLowerCase());
 
         if (tx.action === "zapOut" && tx.step === "approve") {
           const ctxSnap = state.drawerContext ? { ...state.drawerContext } : null;
           $("txDrawerStatus").innerHTML = `Step 1/2 Approved! Loading Step 2/2 (Sell ${escHtml(tx.symbol || "")} → HYPE)… ${txLink}`;
           toast(`Approved exact ${tx.symbol || "shares"}! Preparing Step 2/2 (Sell → HYPE)…`, "ok");
           btn.textContent = "Approved ✓ — Step 2/2…";
-          if (ctxSnap && ctxSnap.action === "zapOut") {
+          if (ctxSnap && ctxSnap.action === "zapOut" && !switchedAcc) {
             setTimeout(() => {
               if (reqIdAtSubmit !== state.drawerRequestId || !isDrawerOpen() || state.txSubmitting) return;
               openZapOutDrawer(ctxSnap.compositeAddr, ctxSnap.symbol, liveAcc, ctxSnap.sharesPct || 100, ctxSnap.slippageBps);
@@ -2899,7 +2913,7 @@
           btn.textContent = "Confirmed ✓";
 
           // Refresh wallet holdings in background
-          syncConnectedWalletData(liveAcc, state.activeTab === "xray");
+          if (nowAcc && !switchedAcc) syncConnectedWalletData(liveAcc, state.activeTab === "xray");
 
           // Mark step ✓ ONLY after on-chain receipt status === 0x1!
           if (state.txQueue.length > 0) {
@@ -2907,7 +2921,7 @@
             state.txQueueDone.add(stepIdxAtSubmit);
             renderQueueStepper();
             const nextIdx = state.txQueue.findIndex((_, i) => !state.txQueueDone.has(i));
-            if (nextIdx !== -1) {
+            if (nextIdx !== -1 && !switchedAcc) {
               setTimeout(() => {
                 if (reqIdAtSubmit !== state.drawerRequestId || !isDrawerOpen() || state.txSubmitting) return;
                 state.txQueueIdx = nextIdx;
@@ -2919,6 +2933,7 @@
       } else if (receipt && receipt.status === "0x0") {
         $("txDrawerStatus").innerHTML = `Transaction reverted on-chain. ${txLink}`;
         toast("Transaction reverted on Elysium. Try increasing slippage.", "err");
+        ctxAtSubmit.sent = false;
         state.txSubmitting = false;
         btn.disabled = false;
         btn.textContent = "Retry transaction";
@@ -2931,6 +2946,9 @@
       }
     } catch (err) {
       state.txSubmitting = false;
+      if (broadcasted) return;
+      ctxAtSubmit.sent = false;
+      if (reqIdAtSubmit !== state.drawerRequestId || !isDrawerOpen()) return;
       $("txDrawerStatus").textContent = err.message || "Transaction rejected.";
       toast(err.message || "Transaction canceled.", "err");
       if (state.pendingTx && state.pendingTx.signable) {
@@ -3153,8 +3171,8 @@
 
         // Rebuild open modal AFTER wallet holdings + plan finish syncing so queue & recipient match the new account!
         if (isDrawerOpen()) {
-          await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
-          if (nextAcc) toast(`Switched to ${shortAddr(nextAcc)} — rebuilt checkout transaction & split.`, "info");
+          const rebuilt = await rebuildOpenDrawerForActiveAccount({ syncFromPlan: true });
+          if (nextAcc && rebuilt !== false) toast(`Switched to ${shortAddr(nextAcc)} — rebuilt checkout transaction & split.`, "info");
         }
       });
       window.ethereum.on("chainChanged", (hexId) => {
