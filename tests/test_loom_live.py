@@ -267,6 +267,12 @@ def run_all() -> None:
     for ev in fl["events"]:
         if ev["kind"] in ("buy", "sell") and not ev["isAtomicArb"]:
             assert ev["category"] == "swap", f"Event kind={ev['kind']} must map to swap category"
+        # Account = wallet that signed the tx, never Multicall3 or an arb contract
+        if ev["txHash"]:
+            on_chain = eng.rpc.call("eth_getTransactionByHash", [ev["txHash"]])
+            assert ev["accountFull"].lower() == on_chain["from"].lower(), f"Wrong account on {ev['txHash']}"
+    lp_keys = [(ev["txHash"], ev["composite"]) for ev in fl["events"] if ev["category"] == "lp"]
+    assert len(lp_keys) == len(set(lp_keys)), "One LP row per tx + composite expected"
     print(
         f"[PASS] Market Flow Feed: {fl['counts']['total']} events, {len(fl['lookalikeComposites'])} house lookalikes flagged"
     )

@@ -2264,8 +2264,14 @@ class LoomEngine:
         summaries = [_summarize_composite(c, collisions) for c in composites]
         by_addr = {s["address"]: s for s in summaries}
 
-        act = self.client.get_activity(limit=max(20, min(100, int(limit))))
+        # Always read Montra's full 100-event page: one LP reposition alone can emit 16 events.
+        act = self.client.get_activity(limit=100)
         raw_events = act.get("items") or act.get("activity") or act.get("events") or (act if isinstance(act, list) else [])
+        # The oldest tx on a page can be cut in half (its "add" without its "remove"), so leave it out.
+        if isinstance(act, dict) and act.get("next") and raw_events:
+            oldest_tx = raw_events[-1].get("txHash")
+            raw_events = [ev for ev in raw_events if ev.get("txHash") != oldest_tx] or raw_events
+        senders = self.rpc.get_tx_senders([ev.get("txHash") or "" for ev in raw_events])
 
         # Detect same-tx atomic arbitrage (mint + pool_sell or pool_buy + redeem in identical txHash)
         tx_kinds: dict[str, set[str]] = defaultdict(set)
@@ -2293,9 +2299,32 @@ class LoomEngine:
             "create": ("Created", "other"),
         }
 
+        def _event_hype(ev: dict[str, Any], comp: dict[str, Any] | None) -> float:
+            hype = _wei_to_float(ev.get("hype"), 18) if ev.get("hype") else 0.0
+            shares = _wei_to_float(ev.get("shares"), 18)
+            nav = comp["navHype"] if comp else 0.0
+            if ev.get("kind") in ("add", "remove"):
+                return hype + shares * nav  # LP ranges hold HYPE, shares, or both
+            return hype if hype > 0 else shares * nav
+
+        # Per tx + composite: total LP added vs removed, so moving a range is not shown as new or lost liquidity.
+        lp_totals: dict[tuple[str, str], list[float]] = defaultdict(lambda: [0.0, 0.0])
+        arb_pool_hype: dict[str, float] = defaultdict(float)
+        traded: set[tuple[str, str]] = set()
+        for ev in raw_events:
+            key = ((ev.get("txHash") or "").lower(), (ev.get("composite") or "").lower())
+            kind = ev.get("kind")
+            if kind in ("add", "remove"):
+                lp_totals[key][0 if kind == "add" else 1] += _event_hype(ev, by_addr.get(key[1]))
+            elif kind in ("pool_buy", "pool_sell"):
+                arb_pool_hype[key[0]] += _event_hype(ev, by_addr.get(key[1]))
+            if kind in ("buy", "sell", "mint", "redeem"):
+                traded.add(key)
+
         feed: list[dict[str, Any]] = []
         counts = Counter()
         seen_atomic_tx: set[str] = set()
+        seen_lp: set[tuple[str, str]] = set()
 
         for ev in raw_events:
             kind = ev.get("kind") or "unknown"
@@ -2304,23 +2333,39 @@ class LoomEngine:
             comp = by_addr.get(comp_addr)
             sym = ev.get("symbol") or (comp["symbol"] if comp else "?")
             shares = _wei_to_float(ev.get("shares"), 18)
-            hype_amt = _wei_to_float(ev.get("hype"), 18) if ev.get("hype") else 0.0
-            if hype_amt <= 0 and comp and shares > 0:
-                hype_amt = shares * comp["navHype"]
-            usd_amt = hype_amt * hype_usd
+            hype_amt = _event_hype(ev, comp)
+            net_hype: float | None = None
 
             is_atomic = txh in atomic_txs
             if is_atomic:
                 if txh in seen_atomic_tx:
                     continue
                 seen_atomic_tx.add(txh)
+                hype_amt = arb_pool_hype.get(txh) or hype_amt
                 label = "Atomic Arb (Mint + Sell)" if "mint" in tx_kinds[txh] else "Atomic Arb (Buy + Redeem)"
                 category = "arb"
+            elif kind in ("add", "remove"):
+                if (txh, comp_addr) in seen_lp:
+                    continue
+                seen_lp.add((txh, comp_addr))
+                added, removed = lp_totals[(txh, comp_addr)]
+                net_hype = added - removed
+                category = "lp"
+                if added > 0 and removed > 0 and abs(net_hype) <= 0.05 * max(added, removed):
+                    kind, label, hype_amt = "reposition", "LP Repositioned", max(added, removed)
+                elif net_hype >= 0:
+                    kind, label, hype_amt = "add", "LP Added", net_hype
+                else:
+                    kind, label, hype_amt = "remove", "LP Removed", -net_hype
+            elif kind == "harvest" and (txh, comp_addr) in traded:
+                continue  # Automatic claim inside a zap/redeem, not a separate action.
             else:
                 label, category = kind_labels.get(kind, (kind.replace("_", " ").title(), "other"))
 
             counts[category] += 1
-            acct = (ev.get("account") or ev.get("to") or "").lower()
+            usd_amt = hype_amt * hype_usd
+            # The signer, not Multicall3 or an arb contract that happened to call the composite.
+            acct = senders.get(txh) or (ev.get("to") or ev.get("account") or "").lower()
             feed.append({
                 "id": ev.get("id") or f"{txh}-{kind}",
                 "kind": kind,
@@ -2332,6 +2377,7 @@ class LoomEngine:
                 "composite": checksum_address(comp_addr) if comp_addr else "",
                 "shares": round(shares, 4),
                 "hype": round(hype_amt, 4),
+                "netHype": round(net_hype, 4) if net_hype is not None else None,
                 "usd": round(usd_amt, 2),
                 "account": f"{acct[:6]}…{acct[-4:]}" if len(acct) >= 10 else acct,
                 "accountFull": checksum_address(acct) if len(acct) == 42 else acct,
@@ -2340,6 +2386,9 @@ class LoomEngine:
                 "txHash": txh,
                 "explorerTxUrl": f"{ELYSIUM_EXPLORER_URL}/tx/{txh}" if txh else None,
             })
+
+        feed = feed[: max(20, min(100, int(limit)))]
+        counts = Counter(f["category"] for f in feed)
 
         # Market Flow & Liquidity Insights (pure portfolio & capital flow signals)
         notices: list[dict[str, Any]] = []
@@ -2351,7 +2400,8 @@ class LoomEngine:
         })
 
         # Largest recent Uniswap v4 LP liquidity move
-        lp_events = [f for f in feed if f["category"] == "lp" and f["hype"] > 0]
+        lp_events = [f for f in feed if f["category"] == "lp" and f["kind"] != "reposition" and f["hype"] > 0]
+        moved = [f for f in feed if f["kind"] == "reposition"]
         if lp_events:
             top_lp = max(lp_events, key=lambda x: x["hype"])
             verb = "removed from" if top_lp["kind"] == "remove" else "added to"
@@ -2362,6 +2412,14 @@ class LoomEngine:
                 "detail": f"Uniswap v4 depth shifted recently (${top_lp['usd']:.2f}). Compare Pool vs official CompositeZapV3 in Mix & Zap before sizing large entries.",
                 "symbol": top_lp["symbol"],
                 "composite": top_lp["composite"],
+            })
+        elif moved:
+            mv_syms = ", ".join(dict.fromkeys(f["symbol"] for f in moved))
+            notices.append({
+                "severity": "info",
+                "category": "lp_shift",
+                "title": f"{len(moved)} LP range move{'s' if len(moved) != 1 else ''}, no net liquidity change",
+                "detail": f"Providers re-centred their Uniswap v4 ranges in {mv_syms}. They removed and re-added the same liquidity in one tx.",
             })
 
         # Same-tx atomic arbitrage pulse proving live NAV peg maintenance
@@ -2380,6 +2438,8 @@ class LoomEngine:
         vol_by_sym: dict[str, float] = defaultdict(float)
         cnt_by_sym: dict[str, int] = defaultdict(int)
         for f in feed:
+            if f["kind"] == "reposition":
+                continue
             vol_by_sym[f["symbol"]] += f["hype"]
             cnt_by_sym[f["symbol"]] += 1
         if vol_by_sym:

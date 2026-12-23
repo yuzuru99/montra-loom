@@ -89,7 +89,8 @@ def run_once(
             continue
         hype = float(ev.get("hype", 0))
         usd = float(ev.get("usd", 0))
-        if ev.get("category") == "lp" and hype >= min_lp_hype:
+        # "reposition" = same liquidity removed and re-added in one tx, so nothing to alert on
+        if ev.get("category") == "lp" and ev.get("kind") != "reposition" and hype >= min_lp_hype:
             verb = "LP REMOVED" if ev.get("kind") == "remove" else "LP ADDED"
             msg = f"[{verb}] {ev.get('symbol')}: {hype:.3f} HYPE (${usd:.2f}) | {ev.get('explorerTxUrl') or ''}"
             alerts.append(msg)

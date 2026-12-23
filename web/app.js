@@ -252,7 +252,7 @@
       sec.classList.toggle("is-active", sec.id === `view-${tab}`);
     });
     requestAnimationFrame(syncAllThumbs);
-    if (tab === "flow" && !state.flow) loadFlowFeed();
+    if (tab === "flow") loadFlowFeed({ background: Boolean(state.flow) });
   }
 
   // =========================================================================
@@ -1435,11 +1435,11 @@
   // =========================================================================
   const FLOW_PAGE_SIZE = 10;
 
-  async function loadFlowFeed() {
+  async function loadFlowFeed({ background = false } = {}) {
     try {
       const data = await apiGet("/api/flow?limit=60");
       state.flow = data;
-      state.flowPage = 1;
+      if (!background) state.flowPage = 1;
       const badge = $("flowNoticeCount");
       if (badge) {
         const evCount = (data.counts && data.counts.total) || (data.events || []).length;
@@ -1449,7 +1449,7 @@
       renderFlowView(data);
       requestAnimationFrame(syncAllThumbs);
     } catch (err) {
-      toast(`Market flow error: ${err.message}`, "err");
+      if (!background) toast(`Market flow error: ${err.message}`, "err");
     }
   }
 
@@ -3189,6 +3189,9 @@
     }
     await Promise.all([loadOverview(), loadMixPlan()]);
     loadFlowFeed();
+    setInterval(() => {
+      if (state.activeTab === "flow" && !document.hidden) loadFlowFeed({ background: true });
+    }, 30000);
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -648,6 +648,7 @@ class ElysiumRPC:
         self.rpc_url = rpc_url
         self.public_rpc_url = public_rpc_url
         self.timeout = timeout
+        self._tx_sender_cache: dict[str, str] = {}
         self._lock = threading.Lock()
         self._registry_cache: tuple[float, dict[str, Any]] | None = None
         self._registry_inflight: threading.Event | None = None
@@ -861,6 +862,27 @@ class ElysiumRPC:
 
         by_id = {item["id"]: item for item in items}
         return [by_id.get(idx + 1, {}) for idx in range(len(requests))]
+
+    def get_tx_senders(self, tx_hashes: list[str]) -> dict[str, str]:
+        """Map txHash -> tx.from (the wallet that signed). Mined senders never change, so they are cached for good."""
+        wanted = [h.lower() for h in dict.fromkeys(tx_hashes) if h]
+        with self._lock:
+            missing = [h for h in wanted if h not in self._tx_sender_cache]
+        for i in range(0, len(missing), 25):
+            chunk = missing[i : i + 25]
+            try:
+                items = self.batch([("eth_getTransactionByHash", [h]) for h in chunk])
+            except ElysiumRPCError:
+                break  # Tape still renders; unresolved rows fall back to Montra's own account/to fields.
+            with self._lock:
+                for h, item in zip(chunk, items):
+                    sender = ((item or {}).get("result") or {}).get("from")
+                    if sender:
+                        self._tx_sender_cache[h] = sender.lower()
+                while len(self._tx_sender_cache) > 5000:
+                    self._tx_sender_cache.pop(next(iter(self._tx_sender_cache)))
+        with self._lock:
+            return {h: self._tx_sender_cache[h] for h in wanted if h in self._tx_sender_cache}
 
     def aggregate3(self, calls: list[tuple[str, bool, bytes]]) -> list[tuple[bool, bytes]]:
         if not calls:
