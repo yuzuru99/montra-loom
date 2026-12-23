@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <!-- Ambient Optical Aurora & Woven Horizon -->
@@ -230,10 +230,10 @@
           <div class="alloc-footer-bar">
             <div class="alloc-footer-meta">
               <div class="mono-sm" id="batchSummaryLine">3 baskets · 10.00 HYPE total</div>
-              <div class="sym-sub">Official <code class="inline-code">CompositeZapV3</code> · live simulated before signing</div>
+              <div class="sym-sub">1-tx atomic via <code class="inline-code">Multicall3</code> → <code class="inline-code">CompositeZapV3</code> · live simulated</div>
             </div>
             <button type="button" class="btn-loom-glow" id="zapAllBtn">
-              <span>Zap full split</span>
+              <span id="zapAllBtnLabel">Zap full split (1 tx)</span>
               <span class="btn-arrow" aria-hidden="true">→</span>
             </button>
           </div>
@@ -565,6 +565,6 @@
 
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=12" defer></script>
+  <script src="/static/app.js?v=13" defer></script>
 </body>
 </html>

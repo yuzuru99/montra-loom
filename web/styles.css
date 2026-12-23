@@ -2889,3 +2889,140 @@ a:focus-visible {
     font-size: 1.32rem;
   }
 }
+
+/* ===========================================================
+ * v12: 1-TX ATOMIC BATCH & EXIT-TO-HYPE (ZAPOUT) CONTROLS
+ * =========================================================== */
+.batch-mode-tray {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  padding: 3px;
+  gap: 4px;
+}
+
+.batch-mode-tray .tray-btn {
+  padding: 7px 10px;
+  font-size: 0.75rem;
+  justify-content: center;
+  border-radius: 8px;
+}
+
+.batch-mode-tray .tray-btn.is-active {
+  background: linear-gradient(180deg, #212d42 0%, #172031 100%);
+  box-shadow: var(--shadow-thumb);
+  color: var(--ink-primary);
+}
+
+.tx-batch-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.tx-batch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(69, 227, 176, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(69, 227, 176, 0.24);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-primary);
+}
+
+.tx-batch-pill strong {
+  color: #7df5ce;
+  font-weight: 700;
+}
+
+.tx-step-banner {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tx-step-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(155, 185, 230, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(155, 185, 230, 0.12);
+  font-size: 0.74rem;
+  color: var(--ink-secondary);
+}
+
+.tx-step-chip.is-active {
+  background: rgba(69, 227, 176, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(69, 227, 176, 0.38);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.tx-step-chip.is-done {
+  background: rgba(69, 227, 176, 0.06);
+  box-shadow: inset 0 0 0 1px rgba(69, 227, 176, 0.22);
+  color: #7df5ce;
+}
+
+.tx-step-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: rgba(155, 185, 230, 0.14);
+  color: var(--ink-secondary);
+}
+
+.tx-step-chip.is-active .tx-step-dot,
+.tx-step-chip.is-done .tx-step-dot {
+  background: var(--loom);
+  color: #031912;
+}
+
+.tx-sell-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tx-sell-controls .recessed-tray {
+  padding: 3px;
+  gap: 3px;
+}
+
+.tx-sell-controls .tray-btn {
+  padding: 5px 9px;
+  font-size: 0.72rem;
+  border-radius: 7px;
+}
+
+.tx-sell-controls .tray-btn.is-active {
+  background: linear-gradient(180deg, #212d42 0%, #172031 100%);
+  box-shadow: var(--shadow-thumb);
+  color: var(--ink-primary);
+}
+
+.tx-leg-basket-tag {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(138, 180, 255, 0.12);
+  color: #9dc2ff;
+  letter-spacing: 0.02em;
+}
+

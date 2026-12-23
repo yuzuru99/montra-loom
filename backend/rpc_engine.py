@@ -23,6 +23,7 @@ from typing import Any
 
 ELYSIUM_CHAIN_ID = 99901
 ELYSIUM_RPC_URL = "https://rpc.montramarkets.xyz"
+PUBLIC_ELYSIUM_RPC_URL = "https://rpc.elysium.kinetiq.xyz"
 ELYSIUM_EXPLORER_URL = "https://elysium.kinetiq.xyz/explorer"
 
 # Official pinned Montra Registry & Elysium Multicall3
@@ -107,16 +108,24 @@ def selector(signature: str) -> bytes:
 SEL_REGISTRY_GET = selector("get(bytes32)")  # 0x8eaa6ac0
 SEL_IS_COMPOSITE = selector("isComposite(address)")  # 0xae6a0bab
 SEL_BALANCE_OF = selector("balanceOf(address)")  # 0x70a08231
+SEL_ALLOWANCE = selector("allowance(address,address)")  # 0xdd62ed3e
 SEL_PREVIEW_REDEEM = selector("previewRedeem(uint256)")  # 0x4cdad506
 SEL_ASSETS = selector("assets()")  # 0x71a97305
 SEL_CLAIM_MASK = selector("claimMask()")  # 0x380ffbf6
 SEL_HARVEST = selector("harvest(uint256)")  # 0xddc63262
 SEL_REDEEM = selector("redeem(uint256,address,uint256,uint256[])")  # 0x815822c1
 SEL_AGGREGATE3 = selector("aggregate3((address,bool,bytes)[])")  # 0x82ad56cb
+SEL_AGGREGATE3_VALUE = selector("aggregate3Value((address,bool,uint256,bytes)[])")  # 0x174dea71
 SEL_ZAP_IN = selector(
     "zapIn((address,uint256,(address,address,uint24,int24,address)[][],uint256[],address,uint256))"
 )  # 0x90f92706
+SEL_ZAP_OUT = selector(
+    "zapOut((address,uint256,uint256,uint256[],(address,address,uint24,int24,address)[][],uint256[],address,uint256))"
+)  # 0x0ce44e04
 SEL_APPROVE = selector("approve(address,uint256)")  # 0x095ea7b3
+
+SEL_ERR_BAD_ROUTE = "0x" + selector("BadRoute(uint256)").hex()
+SEL_ERR_NATIVE_REFUSED = "0x" + selector("NativeRefused()").hex()
 
 
 def is_valid_address(addr: str) -> bool:
@@ -201,8 +210,33 @@ def enc_pool_key_matrix(routes: list[list[dict[str, Any]]]) -> bytes:
     return enc_uint256(n) + bytes(head) + bytes(tail)
 
 
+# OpenZeppelin v5 ERC-7201 storage namespace for ERC20Upgradeable (`openzeppelin.storage.ERC20`):
+# slot 0 = _balances, slot 1 = _allowances (verified live on Montra Composite contracts!)
+_OZ_ERC7201_ERC20_BASE = (
+    int.from_bytes(
+        keccak256(enc_uint256(int.from_bytes(keccak256(b"openzeppelin.storage.ERC20"), "big") - 1)),
+        "big",
+    )
+    & ~0xFF
+)
+
+
+def oz_erc7201_allowance_slot(owner: str, spender: str) -> str:
+    """Return the exact storage slot for Composite._allowances[owner][spender] (OZ v5 ERC-7201)."""
+    outer = keccak256(enc_address(owner) + enc_uint256(_OZ_ERC7201_ERC20_BASE + 1))
+    return "0x" + keccak256(enc_address(spender) + outer).hex()
+
+
 def encode_balance_of(account: str) -> bytes:
     return SEL_BALANCE_OF + enc_address(account)
+
+
+def encode_allowance(owner: str, spender: str) -> bytes:
+    return SEL_ALLOWANCE + enc_address(owner) + enc_address(spender)
+
+
+def encode_approve(spender: str, amount_wei: int) -> str:
+    return "0x" + (SEL_APPROVE + enc_address(spender) + enc_uint256(amount_wei)).hex()
 
 
 def encode_preview_redeem(shares_wei: int) -> bytes:
@@ -247,13 +281,6 @@ def encode_zap_in(
     deadline: int,
 ) -> str:
     """Encode CompositeZapV3.zapIn(Buy calldata b) where Buy is a dynamic tuple."""
-    # Buy has 6 fields:
-    # 0: composite (address, static)
-    # 1: shares (uint256, static)
-    # 2: routes (PoolKey[][], dynamic -> offset)
-    # 3: maxSpend (uint256[], dynamic -> offset)
-    # 4: to (address, static)
-    # 5: deadline (uint256, static)
     routes_bytes = enc_pool_key_matrix(routes)
     max_spend_bytes = enc_uint256_array(max_spend)
 
@@ -273,6 +300,51 @@ def encode_zap_in(
     )
     # Single dynamic tuple parameter starts at offset 0x20 (32)
     return "0x" + (SEL_ZAP_IN + enc_uint256(32) + buy_struct).hex()
+
+
+def encode_zap_out(
+    composite: str,
+    shares_wei: int,
+    skip_mask: int,
+    min_assets: list[int],
+    routes: list[list[dict[str, Any]]],
+    min_out: list[int],
+    to: str,
+    deadline: int,
+) -> str:
+    """Encode CompositeZapV3.zapOut(Sell calldata s) where Sell is a dynamic tuple."""
+    # Sell has 8 fields (head_size = 256):
+    # 0: composite (address, static)
+    # 1: shares (uint256, static)
+    # 2: skipMask (uint256, static)
+    # 3: minAssets (uint256[], dynamic -> offset)
+    # 4: routes (PoolKey[][], dynamic -> offset)
+    # 5: minOut (uint256[], dynamic -> offset)
+    # 6: to (address, static)
+    # 7: deadline (uint256, static)
+    min_assets_bytes = enc_uint256_array(min_assets)
+    routes_bytes = enc_pool_key_matrix(routes)
+    min_out_bytes = enc_uint256_array(min_out)
+
+    head_size = 8 * 32  # 256 bytes
+    min_assets_off = head_size
+    routes_off = min_assets_off + len(min_assets_bytes)
+    min_out_off = routes_off + len(routes_bytes)
+
+    sell_struct = (
+        enc_address(composite)
+        + enc_uint256(shares_wei)
+        + enc_uint256(skip_mask)
+        + enc_uint256(min_assets_off)
+        + enc_uint256(routes_off)
+        + enc_uint256(min_out_off)
+        + enc_address(to)
+        + enc_uint256(deadline)
+        + min_assets_bytes
+        + routes_bytes
+        + min_out_bytes
+    )
+    return "0x" + (SEL_ZAP_OUT + enc_uint256(32) + sell_struct).hex()
 
 
 def encode_aggregate3(calls: list[tuple[str, bool, bytes]]) -> str:
@@ -296,6 +368,33 @@ def encode_aggregate3(calls: list[tuple[str, bool, bytes]]) -> str:
     return "0x" + (SEL_AGGREGATE3 + enc_uint256(32) + arr_encoded).hex()
 
 
+def encode_aggregate3_value(calls: list[tuple[str, bool, int, bytes]]) -> str:
+    """Encode Multicall3.aggregate3Value(Call3Value[] calldata calls)."""
+    n = len(calls)
+    encoded_items: list[bytes] = []
+    for target, allow_failure, value_wei, call_data in calls:
+        # Call3Value is dynamic: (address target, bool allowFailure, uint256 value, bytes callData) -> offset 128
+        item = (
+            enc_address(target)
+            + enc_bool(allow_failure)
+            + enc_uint256(value_wei)
+            + enc_uint256(128)
+            + enc_bytes(call_data)
+        )
+        encoded_items.append(item)
+
+    arr_head = bytearray()
+    arr_tail = bytearray()
+    offset = 32 * n
+    for item in encoded_items:
+        arr_head.extend(enc_uint256(offset))
+        arr_tail.extend(item)
+        offset += len(item)
+
+    arr_encoded = enc_uint256(n) + bytes(arr_head) + bytes(arr_tail)
+    return "0x" + (SEL_AGGREGATE3_VALUE + enc_uint256(32) + arr_encoded).hex()
+
+
 def decode_uint256_array(data: bytes) -> list[int]:
     if len(data) < 64:
         return []
@@ -311,6 +410,20 @@ def decode_uint256_array(data: bytes) -> list[int]:
         out.append(int.from_bytes(data[pos : pos + 32], "big"))
         pos += 32
     return out
+
+
+def decode_zap_out_result(hex_result: str) -> tuple[list[int], list[int]]:
+    """Decode CompositeZapV3.zapOut return tuple (uint256[] amounts, uint256[] out)."""
+    raw = bytes.fromhex(hex_result[2:] if hex_result.startswith("0x") else hex_result)
+    if len(raw) < 128:
+        return [], []
+    off0 = int.from_bytes(raw[0:32], "big")
+    off1 = int.from_bytes(raw[32:64], "big")
+    if off0 + 32 > len(raw) or off1 + 32 > len(raw):
+        return [], []
+    amounts = decode_uint256_array(enc_uint256(32) + raw[off0:])
+    outs = decode_uint256_array(enc_uint256(32) + raw[off1:])
+    return amounts, outs
 
 
 def decode_address_array(data: bytes) -> list[str]:
@@ -454,7 +567,32 @@ def decode_revert_error(rpc_error: dict[str, Any] | None, leg_symbols: list[str]
             "message": msg,
         }
 
-    # 6. Standard Solidity Error(string) -> 0x08c379a0
+    # 6. CompositeZapV3 BadRoute(uint256 index) & NativeRefused()
+    if data_hex.startswith(SEL_ERR_BAD_ROUTE):
+        leg_idx = None
+        leg_sym = "an underlying leg"
+        if len(data_hex) >= 10 + 64:
+            raw = bytes.fromhex(data_hex[10 : 10 + 64])
+            leg_idx = int.from_bytes(raw[0:32], "big")
+            leg_sym = leg_symbols[leg_idx] if (leg_symbols and 0 <= leg_idx < len(leg_symbols)) else f"leg #{leg_idx}"
+        return {
+            "code": "BadRoute",
+            "insufficientFunds": False,
+            "insufficientLiquidity": False,
+            "legIndex": leg_idx,
+            "legSymbol": leg_sym,
+            "message": f"Invalid swap route on {leg_sym} (BadRoute). Refresh quote or use Redeem in-kind.",
+        }
+
+    if data_hex.startswith(SEL_ERR_NATIVE_REFUSED):
+        return {
+            "code": "NativeRefused",
+            "insufficientFunds": False,
+            "insufficientLiquidity": False,
+            "message": "Recipient address refused native HYPE transfer (NativeRefused).",
+        }
+
+    # 7. Standard Solidity Error(string) -> 0x08c379a0
     if data_hex.startswith("0x08c379a0") and len(data_hex) >= 10 + 128:
         try:
             raw = bytes.fromhex(data_hex[10:])
@@ -493,31 +631,56 @@ class ElysiumRPCError(RuntimeError):
 class ElysiumRPC:
     """Thread-safe Elysium Mainnet (99901) JSON-RPC client with short TTL cache for registry/block."""
 
-    def __init__(self, rpc_url: str = ELYSIUM_RPC_URL, timeout: float = 12.0) -> None:
+    def __init__(
+        self,
+        rpc_url: str = ELYSIUM_RPC_URL,
+        public_rpc_url: str = PUBLIC_ELYSIUM_RPC_URL,
+        timeout: float = 12.0,
+    ) -> None:
         self.rpc_url = rpc_url
+        self.public_rpc_url = public_rpc_url
         self.timeout = timeout
         self._lock = threading.Lock()
         self._registry_cache: tuple[float, dict[str, Any]] | None = None
         self._registry_inflight: threading.Event | None = None
         self._verified_composites: set[tuple[str, str]] = set()
 
-    def call(self, method: str, params: list[Any]) -> Any:
+    def _call_url(self, url: str, method: str, params: list[Any], retries: int = 0) -> Any:
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
-        req = urllib.request.Request(
-            self.rpc_url,
-            data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "MontraLoom/1.0"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise ElysiumRPCError(f"RPC {method} failed: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "MontraLoom/1.0"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                if "error" in body and body["error"]:
+                    raise ElysiumRPCError(f"RPC {method} error: {body['error']}", rpc_error=body["error"])
+                return body.get("result")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < retries:
+                    time.sleep(0.6 * (attempt + 1))
+                    last_exc = exc
+                    continue
+                raise ElysiumRPCError(f"RPC {method} failed: {exc}") from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                if attempt < retries:
+                    time.sleep(0.4 * (attempt + 1))
+                    last_exc = exc
+                    continue
+                raise ElysiumRPCError(f"RPC {method} failed: {exc}") from exc
+        raise ElysiumRPCError(f"RPC {method} failed: {last_exc}")
 
-        if "error" in body and body["error"]:
-            raise ElysiumRPCError(f"RPC {method} error: {body['error']}", rpc_error=body["error"])
-        return body.get("result")
+    def call(self, method: str, params: list[Any]) -> Any:
+        return self._call_url(self.rpc_url, method, params, retries=0)
+
+    def call_public_override(self, method: str, params: list[Any]) -> Any:
+        """Call Elysium's public RPC (which serves eth_call stateOverride, per Montra /docs/integrate)."""
+        return self._call_url(self.public_rpc_url, method, params, retries=2)
 
     def simulate_tx(
         self,

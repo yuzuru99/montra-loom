@@ -94,6 +94,25 @@ class ZapInTxRequest(BaseModel):
     slippageBps: int = Field(default=150, ge=50, le=1000)
 
 
+class ZapOutTxRequest(BaseModel):
+    compositeAddress: str
+    walletAddress: str
+    sharesPct: float = Field(default=100.0, ge=1.0, le=100.0)
+    slippageBps: int = Field(default=150, ge=50, le=1000)
+
+
+class ZapBatchItem(BaseModel):
+    compositeAddress: str
+    hypeAmount: float = Field(ge=0.001, le=50000.0)
+
+
+class ZapBatchTxRequest(BaseModel):
+    items: list[ZapBatchItem] = Field(min_length=1, max_length=6)
+    recipientAddress: str | None = None
+    senderAddress: str | None = None
+    slippageBps: int = Field(default=150, ge=50, le=1000)
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     reg = await asyncio.to_thread(rpc.get_verified_registry)
@@ -192,6 +211,47 @@ async def post_tx_zap_in(req: ZapInTxRequest) -> dict[str, Any]:
             composite_address=req.compositeAddress,
             recipient_address=req.recipientAddress,
             hype_amount=req.hypeAmount,
+            slippage_bps=req.slippageBps,
+            sender_address=req.senderAddress,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (MontraAPIError, ElysiumRPCError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/tx/zap-out")
+async def post_tx_zap_out(req: ZapOutTxRequest) -> dict[str, Any]:
+    if not is_valid_address(req.compositeAddress) or not is_valid_address(req.walletAddress):
+        raise HTTPException(status_code=400, detail="Invalid composite or wallet address.")
+    try:
+        return await asyncio.to_thread(
+            engine.build_zap_out_tx,
+            composite_address=req.compositeAddress,
+            wallet_address=req.walletAddress,
+            shares_pct=req.sharesPct,
+            slippage_bps=req.slippageBps,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (MontraAPIError, ElysiumRPCError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/tx/zap-batch")
+async def post_tx_zap_batch(req: ZapBatchTxRequest) -> dict[str, Any]:
+    for item in req.items:
+        if not is_valid_address(item.compositeAddress):
+            raise HTTPException(status_code=400, detail=f"Invalid composite address: {item.compositeAddress}")
+    if req.recipientAddress and not is_valid_address(req.recipientAddress):
+        raise HTTPException(status_code=400, detail="Invalid recipient address.")
+    if req.senderAddress and not is_valid_address(req.senderAddress):
+        raise HTTPException(status_code=400, detail="Invalid sender address.")
+    try:
+        return await asyncio.to_thread(
+            engine.build_zap_batch_tx,
+            items=[{"compositeAddress": i.compositeAddress, "hypeAmount": i.hypeAmount} for i in req.items],
+            recipient_address=req.recipientAddress,
             slippage_bps=req.slippageBps,
             sender_address=req.senderAddress,
         )

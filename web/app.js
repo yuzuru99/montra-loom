@@ -51,6 +51,7 @@
     txQueueIdx: 0,
     txQueueDone: new Set(),
     txQueueAccount: null,
+    batchExecMode: "atomic", // "atomic" (1-tx Multicall3) | "sequential" (step-by-step)
 
     animatedNums: {},
   };
@@ -1200,6 +1201,7 @@
       $("batchSummaryLine").textContent = `${activeCount} basket${activeCount === 1 ? "" : "s"} · ${fmtHype(plan.budgetHype, 2)} HYPE (${fmtUsd(plan.budgetUsd)})`;
     }
     if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
+    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? "Zap full split (1 tx)" : "Zap basket";
 
     renderMixLoomDiagram(plan);
     updateWalletRebalanceRibbon();
@@ -1240,6 +1242,7 @@
 
     const zapEligibleCount = plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001).length;
     if ($("zapAllBtn")) $("zapAllBtn").disabled = !state.budgetValid || zapEligibleCount === 0;
+    if ($("zapAllBtnLabel")) $("zapAllBtnLabel").textContent = zapEligibleCount > 1 ? "Zap full split (1 tx)" : "Zap basket";
 
     renderMixLoomDiagram(plan);
     renderBeforeAfterCard(plan);
@@ -1292,7 +1295,7 @@
     banner.classList.toggle("is-connected-banner", Boolean(isOwn));
     $("walletBannerTag").textContent = isOwn ? "YOUR WALLET · CONNECTED" : "READ-ONLY · PUBLIC ADDRESS";
     $("walletBannerText").textContent = isOwn
-      ? `Connected as ${data.wallet} on Elysium Mainnet (#${Number(data.blockNumber).toLocaleString("en-US")}). Official Harvest & Redeem actions are live.`
+      ? `Connected as ${data.wallet} on Elysium Mainnet (#${Number(data.blockNumber).toLocaleString("en-US")}). Official Sell to HYPE, Redeem & Harvest actions are live.`
       : `Viewing public address ${data.wallet} (read-only — does not modify your connected wallet or Mix Planner unless you click Balance in Mix & Zap).`;
 
     $("xrayTotalUsd").textContent = fmtUsd(data.totalPortfolioUsd);
@@ -1324,8 +1327,8 @@
     }
     if ($("xrayPositionsSub")) {
       $("xrayPositionsSub").textContent = isOwn
-        ? "Direct Harvest & slippage-guarded Redeem on official contracts."
-        : "Read-only on-chain snapshot · Connect your own wallet to Harvest or Redeem.";
+        ? "Exit directly to native HYPE via CompositeZapV3, Redeem in-kind, or Harvest rewards."
+        : "Read-only on-chain snapshot · Connect your own wallet to Sell to HYPE, Redeem, or Harvest.";
     }
 
     const posCards = $("xrayPositionsCards");
@@ -1333,11 +1336,15 @@
       .map((p) => {
         let actionsHtml = "";
         if (isOwn) {
+          const isInKindOnly = (p.flags || []).includes("in_kind_only");
           const harvestBtn = p.canHarvest
             ? `<button type="button" class="btn-ghost-sm harvest-trigger" data-addr="${escHtml(p.address)}" data-sym="${escHtml(p.symbol)}">Harvest</button>`
-            : `<button type="button" class="btn-ghost-sm" disabled title="No claimable launch rewards">No rewards</button>`;
-          const redeemBtn = `<button type="button" class="btn-zap-pill redeem-trigger" data-addr="${escHtml(p.address)}" data-sym="${escHtml(p.symbol)}" data-wallet="${escHtml(data.wallet)}">Redeem</button>`;
-          actionsHtml = `${harvestBtn}${redeemBtn}`;
+            : "";
+          const sellHypeBtn = isInKindOnly
+            ? ""
+            : `<button type="button" class="btn-zap-pill sell-hype-trigger" data-addr="${escHtml(p.address)}" data-sym="${escHtml(p.symbol)}" data-wallet="${escHtml(data.wallet)}" title="Sell directly to native HYPE via official CompositeZapV3.zapOut">Sell to HYPE</button>`;
+          const redeemBtn = `<button type="button" class="${isInKindOnly ? "btn-zap-pill" : "btn-ghost-sm"} redeem-trigger" data-addr="${escHtml(p.address)}" data-sym="${escHtml(p.symbol)}" data-wallet="${escHtml(data.wallet)}" title="Redeem in-kind into underlying ERC-20 tokens">Redeem</button>`;
+          actionsHtml = `${harvestBtn}${sellHypeBtn}${redeemBtn}`;
         } else {
           const mUrl = p.montraUrl || `https://composites.montramarkets.xyz/c/${String(p.address || "").toLowerCase()}`;
           actionsHtml = `<span class="tag">Read-only</span><a href="${escHtml(mUrl)}" target="_blank" rel="noopener noreferrer" class="btn-ghost-sm">Montra ↗</a>`;
@@ -1385,6 +1392,7 @@
     });
     if (isOwn) {
       posCards.querySelectorAll(".harvest-trigger").forEach((btn) => btn.addEventListener("click", () => openHarvestDrawer(btn.dataset.addr, btn.dataset.sym)));
+      posCards.querySelectorAll(".sell-hype-trigger").forEach((btn) => btn.addEventListener("click", () => openZapOutDrawer(btn.dataset.addr, btn.dataset.sym, btn.dataset.wallet)));
       posCards.querySelectorAll(".redeem-trigger").forEach((btn) => btn.addEventListener("click", () => openRedeemDrawer(btn.dataset.addr, btn.dataset.sym, btn.dataset.wallet)));
     }
 
@@ -1686,6 +1694,19 @@
     const { syncFromPlan = false } = options;
     if (!isDrawerOpen() || !state.drawerContext) return;
     const ctx = state.drawerContext;
+    if (ctx.action === "zapBatch") {
+      let nextSteps = ctx.steps || [];
+      if (syncFromPlan && state.plan && Array.isArray(state.plan.allocations)) {
+        const updatedSteps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001);
+        if (updatedSteps.length) nextSteps = updatedSteps;
+      }
+      if (nextSteps.length === 1) {
+        await openSingleZapInDrawer(nextSteps[0].address, nextSteps[0].symbol, nextSteps[0].allocationHype, ctx.slippageBps, true, null);
+      } else if (nextSteps.length > 1) {
+        await openAtomicZapBatchDrawer(nextSteps, ctx.slippageBps);
+      }
+      return;
+    }
     if (ctx.action === "zapIn") {
       if (state.txQueue.length > 0) {
         const activeAccLower = state.connectedWallet ? state.connectedWallet.toLowerCase() : null;
@@ -1722,6 +1743,13 @@
       }
     } else if (ctx.action === "harvest") {
       await openHarvestDrawer(ctx.compositeAddr, ctx.symbol);
+    } else if (ctx.action === "zapOut") {
+      if (!state.connectedWallet) {
+        closeTxDrawer();
+        toast("Wallet disconnected — closed Sell to HYPE modal.", "info");
+        return;
+      }
+      await openZapOutDrawer(ctx.compositeAddr, ctx.symbol, state.connectedWallet, ctx.sharesPct || 100, ctx.slippageBps);
     } else if (ctx.action === "redeem") {
       if (!state.connectedWallet) {
         closeTxDrawer();
@@ -1730,6 +1758,40 @@
       }
       await openRedeemDrawer(ctx.compositeAddr, ctx.symbol, state.connectedWallet, ctx.sharesPct || 100);
     }
+  }
+
+  function buildBatchModeToggleHtml(count, activeMode) {
+    return `
+      <div class="recessed-tray batch-mode-tray" id="batchModeTray" role="tablist" aria-label="Execution mode">
+        <button type="button" class="tray-btn ${activeMode === "atomic" ? "is-active" : ""}" data-bmode="atomic">1-Tx Atomic (Multicall3)</button>
+        <button type="button" class="tray-btn ${activeMode === "sequential" ? "is-active" : ""}" data-bmode="sequential">Step-by-Step (${count} tx)</button>
+      </div>`;
+  }
+
+  function bindBatchModeToggle(steps, usedSlippage) {
+    const tray = $("batchModeTray");
+    if (!tray) return;
+    tray.querySelectorAll("[data-bmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.txSubmitting) return;
+        const nextMode = btn.dataset.bmode;
+        if (nextMode === state.batchExecMode) return;
+        state.batchExecMode = nextMode;
+        if ($("zapAllBtnLabel") && steps.length > 1) {
+          $("zapAllBtnLabel").textContent =
+            nextMode === "atomic" ? "Zap full split (1 tx)" : `Zap full split (${steps.length} tx)`;
+        }
+        if (nextMode === "atomic") {
+          openAtomicZapBatchDrawer(steps, usedSlippage);
+        } else {
+          state.txQueue = steps;
+          state.txQueueIdx = 0;
+          state.txQueueDone = new Set();
+          state.txQueueAccount = state.connectedWallet ? state.connectedWallet.toLowerCase() : null;
+          loadCurrentQueueStep(usedSlippage);
+        }
+      });
+    });
   }
 
   function renderQueueStepper() {
@@ -1781,6 +1843,14 @@
     if (!state.budgetValid || !state.plan || !state.plan.allocations) return;
     const steps = state.plan.allocations.filter((a) => Number(a.allocationHype || 0) >= 0.001);
     if (!steps.length) return;
+    if (steps.length === 1) {
+      await openSingleZapInDrawer(steps[0].address, steps[0].symbol, steps[0].allocationHype, null, true, null);
+      return;
+    }
+    if (state.batchExecMode === "atomic") {
+      await openAtomicZapBatchDrawer(steps);
+      return;
+    }
     state.txQueue = steps;
     state.txQueueIdx = 0;
     state.txQueueDone = new Set();
@@ -1788,12 +1858,65 @@
     await loadCurrentQueueStep();
   }
 
+  async function openAtomicZapBatchDrawer(steps, overrideSlippageBps = null) {
+    if (!steps || !steps.length) return;
+    if (steps.length === 1) {
+      await openSingleZapInDrawer(steps[0].address, steps[0].symbol, steps[0].allocationHype, overrideSlippageBps, true, null);
+      return;
+    }
+    const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps);
+    state.txQueue = [];
+    state.txQueueIdx = 0;
+    state.txQueueDone = new Set();
+    state.txQueueAccount = null;
+    state.drawerContext = {
+      action: "zapBatch",
+      steps,
+      slippageBps: usedSlippage,
+      fromPlan: true,
+    };
+
+    const titleSyms = steps.map((s) => s.symbol).join(" + ");
+    openDrawerShell("1-TX ATOMIC · MULTICALL3 → COMPOSITEZAPV3", `Atomic Zap · ${titleSyms}`, false);
+    const reqId = ++state.drawerRequestId;
+
+    try {
+      const tx = await apiPost("/api/tx/zap-batch", {
+        items: steps.map((s) => ({
+          compositeAddress: s.address,
+          hypeAmount: Number(s.allocationHype),
+        })),
+        recipientAddress: state.connectedWallet || null,
+        senderAddress: state.connectedWallet || null,
+        slippageBps: usedSlippage,
+      });
+      if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
+      renderDrawerPayload(tx, buildBatchModeToggleHtml(steps.length, "atomic"));
+      bindBatchModeToggle(steps, usedSlippage);
+      if (!state.connectedWallet) {
+        $("txDrawerStatus").textContent = "Preview mode · atomic calldata is withheld until you connect your Elysium wallet.";
+      }
+    } catch (err) {
+      if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
+      $("txDrawerBody").innerHTML = `${buildBatchModeToggleHtml(steps.length, "atomic")}<div class="notice-card sev-high"><div class="notice-title">Could not build Atomic Batch Zap</div><div class="notice-detail">${escHtml(err.message)}</div></div>`;
+      bindBatchModeToggle(steps, usedSlippage);
+      $("confirmTxBtn").disabled = true;
+      $("confirmTxBtn").textContent = "Unavailable";
+    }
+  }
+
   async function loadCurrentQueueStep(overrideSlippageBps = null) {
     const step = state.txQueue[state.txQueueIdx];
     if (!step) return;
     openDrawerShell(`GUIDED ZAP · STEP ${state.txQueueIdx + 1} OF ${state.txQueue.length}`, `Zap into ${step.symbol}`, true);
     renderQueueStepper();
-    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps, true, null);
+    const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps);
+    const toggleHtml =
+      state.txQueue.length > 1 && state.txQueueDone.size === 0
+        ? buildBatchModeToggleHtml(state.txQueue.length, "sequential")
+        : "";
+    await fetchAndRenderZapIn(step.address, step.symbol, step.allocationHype, overrideSlippageBps, true, null, toggleHtml);
+    if (toggleHtml) bindBatchModeToggle(state.txQueue, usedSlippage);
   }
 
   async function openSingleZapInDrawer(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false, extraNote = null) {
@@ -1803,10 +1926,10 @@
     state.txQueueDone = new Set();
     state.txQueueAccount = null;
     openDrawerShell("OFFICIAL MONTRA COMPOSITEZAPV3", `Zap into ${symbol}`, false);
-    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps, fromPlan, extraNote);
+    await fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps, fromPlan, extraNote, "");
   }
 
-  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false, extraNote = null) {
+  async function fetchAndRenderZapIn(compositeAddr, symbol, hypeAmount, overrideSlippageBps = null, fromPlan = false, extraNote = null, topControlsHtml = "") {
     const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps);
     state.drawerContext = {
       action: "zapIn",
@@ -1820,7 +1943,7 @@
 
     const reqId = ++state.drawerRequestId;
     if (!Number.isFinite(Number(hypeAmount)) || Number(hypeAmount) < 0.001) {
-      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.001 HYPE (Elysium network gas is ~0.0004–0.0011 HYPE per zap). Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
+      $("txDrawerBody").innerHTML = `${topControlsHtml}<div class="notice-card sev-high"><div class="notice-title">Amount below minimum</div><div class="notice-detail">Minimum Zap In amount per composite is 0.001 HYPE (Elysium network gas is ~0.0004–0.0011 HYPE per zap). Raise your budget or allocate more weight to ${escHtml(symbol)}.</div></div>`;
       $("confirmTxBtn").disabled = true;
       $("confirmTxBtn").textContent = "Minimum 0.001 HYPE";
       return;
@@ -1840,13 +1963,13 @@
       const noteHtml = extraNote
         ? `<div class="tx-inline-note is-warn"><span class="tx-note-dot"></span><span>${escHtml(extraNote)}</span></div>`
         : "";
-      renderDrawerPayload(tx, noteHtml);
+      renderDrawerPayload(tx, `${topControlsHtml}${noteHtml}`);
       if (!state.connectedWallet) {
         $("txDrawerStatus").textContent = "Preview mode · calldata is withheld until you connect your Elysium wallet.";
       }
     } catch (err) {
       if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
-      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Could not build Zap transaction</div><div class="notice-detail">${escHtml(err.message)}</div></div>`;
+      $("txDrawerBody").innerHTML = `${topControlsHtml}<div class="notice-card sev-high"><div class="notice-title">Could not build Zap transaction</div><div class="notice-detail">${escHtml(err.message)}</div></div>`;
       $("confirmTxBtn").disabled = true;
       $("confirmTxBtn").textContent = "Unavailable";
     }
@@ -1854,10 +1977,28 @@
 
   function compactRouteLabel(routeStr) {
     const s = String(routeStr || "");
+    if (/unwrap/i.test(s)) return "Direct unwrap";
     if (/wrap/i.test(s)) return "Direct wrap";
+    if (/in-kind/i.test(s)) return "In-kind";
     const m = s.match(/(\d+)-hop/i);
     if (m) return `${m[1]}-hop v4`;
     return s;
+  }
+
+  function getTxActionVerb(tx) {
+    if (!tx) return "Submit";
+    if (tx.action === "zapBatch") {
+      const n = Number(tx.basketCount || (tx.baskets || []).length || 2);
+      return `Atomic Zap (${n} baskets)`;
+    }
+    if (tx.action === "zapIn") return `Zap ${tx.symbol || ""}`.trim();
+    if (tx.action === "zapOut") {
+      return tx.step === "approve"
+        ? `Approve ${tx.symbol || ""} (1/2)`
+        : `Sell ${tx.symbol || ""} → HYPE`;
+    }
+    if (tx.action === "redeem") return "Redeem";
+    return "Harvest";
   }
 
   function renderDrawerPayload(tx, extraControlsHtml = "") {
@@ -1869,6 +2010,7 @@
     const sim = tx.simulation || {};
     const decErr = sim.decodedError || {};
     const isLiquidityCap = Boolean(decErr.insufficientLiquidity || decErr.code === "PartialFill");
+    const isExtremeImpact = decErr.code === "ExtremeImpact";
     const calldataBytes = Number(tx.calldataBytes || (tx.data ? Math.max(0, (String(tx.data).length - 2) / 2) : 0));
     const estGasTxt = tx.estimatedGas ? Number(tx.estimatedGas).toLocaleString("en-US") : "—";
     const limitGasTxt = tx.gasLimitDec ? Number(tx.gasLimitDec).toLocaleString("en-US") : "—";
@@ -1877,19 +2019,32 @@
     let simBannerHtml = "";
     if (sim.routeOk === false) {
       const curSlip = Number(tx.slippageBps || state.slippageBps || 150);
-      // Do NOT offer slippage retries on PartialFill (pool liquidity exhaustion cannot be fixed by slippage)
-      const retryOpts = tx.action === "zapIn" && !isLiquidityCap ? [250, 500].filter((b) => b > curSlip) : [];
+      // Do NOT offer slippage retries on PartialFill or ExtremeImpact
+      const canRetrySlip =
+        (tx.action === "zapIn" || tx.action === "zapBatch" || tx.action === "zapOut") &&
+        !isLiquidityCap &&
+        !isExtremeImpact;
+      const retryOpts = canRetrySlip ? [250, 500].filter((b) => b > curSlip) : [];
       const retryBtns = retryOpts
         .map((bps) => `<button type="button" class="tx-mini-btn retry-slip-btn" data-bps="${bps}">Retry at ${(bps / 100).toFixed(1)}%</button>`)
         .join("");
+      const extremeRedeemBtn =
+        isExtremeImpact && tx.action === "zapOut"
+          ? `<button type="button" class="tx-mini-btn switch-redeem-btn">Switch to Redeem in-kind →</button>`
+          : "";
+      const bannerTitle = isLiquidityCap
+        ? "Insufficient pool liquidity (PartialFill)"
+        : isExtremeImpact
+        ? "Extreme pool impact — signing blocked"
+        : "Simulation reverted on Elysium";
       simBannerHtml = `
         <div class="tx-sim-banner is-err" role="alert">
           <div class="tx-sim-head">
-            <span class="tx-sim-title">✗ ${isLiquidityCap ? "Insufficient pool liquidity (PartialFill)" : "Simulation reverted on Elysium"}</span>
+            <span class="tx-sim-title">✗ ${bannerTitle}</span>
             <span class="mono-sm">Signing blocked</span>
           </div>
           <div class="tx-sim-msg">${escHtml(sim.message || "On-chain eth_call reverted with current parameters.")}</div>
-          ${retryBtns ? `<div class="tx-sim-actions">${retryBtns}</div>` : ""}
+          ${retryBtns || extremeRedeemBtn ? `<div class="tx-sim-actions">${retryBtns}${extremeRedeemBtn}</div>` : ""}
         </div>`;
     } else if (sim.insufficientFunds) {
       simBannerHtml = `
@@ -1904,16 +2059,22 @@
       simBannerHtml = `
         <div class="tx-sim-banner is-ok">
           <div class="tx-sim-head">
-            <span class="tx-sim-title">✓ Route simulated live on Elysium</span>
+            <span class="tx-sim-title">✓ ${tx.action === "zapBatch" ? "1-tx atomic batch simulated live on Elysium" : "Route simulated live on Elysium"}</span>
             <span class="mono-sm">Est. ${estGasTxt} · Limit ${limitGasTxt}</span>
           </div>
           <div class="tx-sim-msg">Preview only — signable calldata &amp; recipient binding activate once you connect your wallet.</div>
         </div>`;
     } else if (sim.ok) {
+      const okTitle =
+        tx.action === "zapBatch"
+          ? `1-tx atomic batch (${tx.basketCount || (tx.baskets || []).length} baskets) simulated live`
+          : tx.action === "zapOut" && tx.step === "approve"
+          ? "Step 1/2 Approve & Step 2/2 zapOut verified live"
+          : "Live Elysium simulation passed";
       simBannerHtml = `
         <div class="tx-sim-banner is-ok">
           <div class="tx-sim-head">
-            <span class="tx-sim-title">✓ Live Elysium simulation passed</span>
+            <span class="tx-sim-title">✓ ${okTitle}</span>
             <span class="mono-sm">Est. ${estGasTxt} · Limit ${limitGasTxt}</span>
           </div>
           <div class="tx-sim-msg">Verified for ${shortAddr(tx.sender || state.connectedWallet)} · re-simulated again right before signing.</div>
@@ -1931,16 +2092,71 @@
     const gasPriceGwei = tx.gasPriceGwei !== null && tx.gasPriceGwei !== undefined ? Number(tx.gasPriceGwei) : null;
     const gasRatioPct = tx.gasToValuePct !== null && tx.gasToValuePct !== undefined ? Number(tx.gasToValuePct) : null;
     const isHighGas = gasRatioPct !== null && gasRatioPct >= 15;
+    const gasLabel =
+      tx.action === "zapOut" && tx.needsApproval
+        ? "Est. total gas (approve + sell)"
+        : "Est. network gas";
+    const gasRatioNoun = tx.action === "zapOut" ? "of payout" : "of zap";
     const gasRowHtml =
       estGasHype !== null && Number.isFinite(estGasHype)
         ? `<div class="tx-gas-row${isHighGas ? " is-warn" : ""}">
-            <span>Est. network gas${gasPriceGwei ? ` (${gasPriceGwei.toFixed(2)} gwei)` : ""}</span>
-            <span><strong>~${fmtHype(estGasHype, 5)} HYPE</strong>${estGasUsd !== null ? ` (≈ ${fmtUsd(estGasUsd)})` : ""}${isHighGas ? ` · ${gasRatioPct.toFixed(0)}% of zap` : ""}</span>
+            <span>${gasLabel}${gasPriceGwei ? ` (${gasPriceGwei.toFixed(2)} gwei)` : ""}</span>
+            <span><strong>~${fmtHype(estGasHype, 5)} HYPE</strong>${estGasUsd !== null ? ` (≈ ${fmtUsd(estGasUsd)})` : ""}${isHighGas ? ` · ${gasRatioPct.toFixed(0)}% ${gasRatioNoun}` : ""}</span>
           </div>`
         : "";
 
     let flowCardHtml = "";
-    if (tx.action === "zapIn") {
+    if (tx.action === "zapBatch") {
+      const simCost = Number(tx.simulatedCostHype ?? tx.estCostHype ?? 0);
+      const simUsd = hypeUsd > 0 ? fmtUsd(simCost * hypeUsd) : "";
+      const deltaPct = Number(tx.costDeltaPct || 0);
+      const deltaStr = Math.abs(deltaPct) >= 0.05 ? ` (${deltaPct > 0 ? "+" : ""}${deltaPct.toFixed(2)}% vs NAV)` : "";
+      const recLine = tx.recipient ? `All shares → ${shortAddr(tx.recipient)}` : "Connect wallet to set recipient";
+      const capPctVal =
+        tx.effectiveCapPct !== null && tx.effectiveCapPct !== undefined
+          ? Number(tx.effectiveCapPct)
+          : Number(tx.slippageBps || 150) / 100;
+      const basketPillsHtml = (tx.baskets || [])
+        .map(
+          (b) => `
+          <span class="tx-batch-pill">
+            <span class="token-dot ${dotClassFor(b.symbol)}"></span>
+            <strong>${escHtml(b.symbol)}</strong>
+            <span>≈ ${fmtUnits(b.shares)} sh</span>
+          </span>`
+        )
+        .join("");
+      flowCardHtml = `
+        <div class="tx-flow-card">
+          <div class="tx-flow-slot">
+            <div class="tx-slot-head">
+              <span class="mini-label">${tx.quotedFromPool ? "You pay (simulated on-chain)" : "You pay (estimated)"}</span>
+              <span class="mono-sm muted">${escHtml(simUsd)}${escHtml(deltaStr)}</span>
+            </div>
+            <div class="tx-slot-main">
+              <span class="tx-big-num">${fmtHype(simCost, 4)}</span>
+              <span class="token-pill"><span class="token-dot dot-hype"></span>HYPE</span>
+            </div>
+            <div class="tx-slot-foot">
+              <span>Max cap <strong>${fmtHype(tx.valueHype, 4)} HYPE</strong> (+${capPctVal.toFixed(1)}% slip)</span>
+              <span class="loom-text">0 wei stuck · auto-refunds</span>
+            </div>
+          </div>
+
+          <div class="tx-flow-bridge" aria-hidden="true">
+            <span class="tx-arrow-orb">↓</span>
+          </div>
+
+          <div class="tx-flow-slot is-receive">
+            <div class="tx-slot-head">
+              <span class="mini-label">You receive (1 atomic tx)</span>
+              <span class="mono-sm muted">${escHtml(recLine)}</span>
+            </div>
+            <div class="tx-batch-pills">${basketPillsHtml}</div>
+          </div>
+          ${gasRowHtml}
+        </div>`;
+    } else if (tx.action === "zapIn") {
       const simCost = Number(tx.simulatedCostHype ?? tx.estCostHype ?? 0);
       const simUsd = hypeUsd > 0 ? fmtUsd(simCost * hypeUsd) : "";
       const deltaPct = Number(tx.costDeltaPct || 0);
@@ -1980,6 +2196,47 @@
             <div class="tx-slot-main">
               <span class="tx-big-num loom-text">≈ ${fmtUnits(tx.shares)}</span>
               <span class="token-pill"><span class="token-dot ${dotClassFor(sym)}"></span>${escHtml(sym)}</span>
+            </div>
+          </div>
+          ${gasRowHtml}
+        </div>`;
+    } else if (tx.action === "zapOut") {
+      const sym = tx.symbol || "COMPOSITE";
+      const expHype = Number(tx.expectedHypeOut || 0);
+      const minHype = Number(tx.minHypeOut || 0);
+      const expUsd = hypeUsd > 0 && expHype > 0 ? fmtUsd(expHype * hypeUsd) : "";
+      const vsNav = Number(tx.vsNavPct || 0);
+      const vsNavStr = Math.abs(vsNav) >= 0.01 ? ` (${vsNav > 0 ? "+" : ""}${vsNav.toFixed(2)}% vs NAV)` : "";
+      const slipPct = (Number(tx.slippageBps || 150) / 100).toFixed(1);
+      flowCardHtml = `
+        <div class="tx-flow-card">
+          <div class="tx-flow-slot">
+            <div class="tx-slot-head">
+              <span class="mini-label">You sell</span>
+              <span class="mono-sm muted">${Number(tx.sharesPct || 100).toFixed(0)}% of balance · ${tx.needsApproval ? "Step 1/2 Approve" : "Step 2/2 Sell"}</span>
+            </div>
+            <div class="tx-slot-main">
+              <span class="tx-big-num">${fmtUnits(tx.shares)}</span>
+              <span class="token-pill"><span class="token-dot ${dotClassFor(sym)}"></span>${escHtml(sym)}</span>
+            </div>
+          </div>
+
+          <div class="tx-flow-bridge" aria-hidden="true">
+            <span class="tx-arrow-orb">↓</span>
+          </div>
+
+          <div class="tx-flow-slot is-receive">
+            <div class="tx-slot-head">
+              <span class="mini-label">You receive (simulated on-chain)</span>
+              <span class="mono-sm muted">${escHtml(expUsd)}${escHtml(vsNavStr)}</span>
+            </div>
+            <div class="tx-slot-main">
+              <span class="tx-big-num loom-text">≈ ${fmtHype(expHype, 5)}</span>
+              <span class="token-pill"><span class="token-dot dot-hype"></span>HYPE</span>
+            </div>
+            <div class="tx-slot-foot">
+              <span>Min out <strong>${fmtHype(minHype, 5)} HYPE</strong> (-${slipPct}% slip)</span>
+              <span class="loom-text">Direct native HYPE</span>
             </div>
           </div>
           ${gasRowHtml}
@@ -2034,12 +2291,46 @@
 
     // 2. Compact Visual Basket Route / Expected Outputs Card
     let legsCardHtml = "";
-    if (tx.legs && tx.legs.length) {
+    if (tx.action === "zapOut" && tx.legs && tx.legs.length) {
       legsCardHtml = `
         <div class="tx-route-card">
           <div class="tx-route-head">
-            <span class="mini-label">Basket route</span>
+            <span class="mini-label">Exit route → HYPE</span>
             <span class="mono-sm muted">${tx.legs.length} underlying legs</span>
+          </div>
+          <div class="tx-leg-list">
+            ${tx.legs
+              .map((leg) => {
+                const rightTxt = leg.inKind
+                  ? `${fmtUnits(leg.redeemedUnits)} returned in-kind`
+                  : leg.expectedHype !== null && leg.expectedHype !== undefined
+                  ? `${fmtUnits(leg.redeemedUnits)} → sim. ${fmtHype(leg.expectedHype, 4)} · min ${fmtHype(leg.minHype, 4)} HYPE`
+                  : `${fmtUnits(leg.redeemedUnits)} → min ${fmtHype(leg.minHype, 4)} HYPE`;
+                return `
+                <div class="tx-leg-row">
+                  <div class="tx-leg-main">
+                    <div class="tx-leg-left">
+                      <span class="tx-leg-sym">${escHtml(leg.symbol)}</span>
+                      <span class="tx-leg-pill">${escHtml(compactRouteLabel(leg.route))}</span>
+                    </div>
+                    <span class="tx-leg-cap">${escHtml(rightTxt)}</span>
+                  </div>
+                </div>`;
+              })
+              .join("")}
+          </div>
+        </div>`;
+    } else if (tx.legs && tx.legs.length) {
+      const routeHeading = tx.action === "zapBatch" ? "Combined atomic legs" : "Basket route";
+      const routeCountSub =
+        tx.action === "zapBatch"
+          ? `${tx.legs.length} legs across ${tx.basketCount || (tx.baskets || []).length} baskets`
+          : `${tx.legs.length} underlying legs`;
+      legsCardHtml = `
+        <div class="tx-route-card">
+          <div class="tx-route-head">
+            <span class="mini-label">${routeHeading}</span>
+            <span class="mono-sm muted">${routeCountSub}</span>
           </div>
           <div class="tx-leg-list">
             ${tx.legs
@@ -2048,10 +2339,12 @@
                   leg.simulatedHype !== null && leg.simulatedHype !== undefined
                     ? `sim. ${fmtHype(leg.simulatedHype, 3)} · max ${fmtHype(leg.maxHype, 3)} HYPE`
                     : `max ${fmtHype(leg.maxHype, 3)} HYPE`;
+                const basketTag = leg.basket ? `<span class="tx-leg-basket-tag">${escHtml(leg.basket)}</span>` : "";
                 return `
                 <div class="tx-leg-row">
                   <div class="tx-leg-main">
                     <div class="tx-leg-left">
+                      ${basketTag}
                       <span class="tx-leg-sym">${escHtml(leg.symbol)}</span>
                       <span class="tx-leg-pct">${Number(leg.weightPct).toFixed(1)}%</span>
                       <span class="tx-leg-pill">${escHtml(compactRouteLabel(leg.route))}</span>
@@ -2090,13 +2383,15 @@
         </div>`;
     }
 
-    // 3. Contextual alerts + Harvest-before-Redeem CTA (only shown when atomic previewRedeem proves real rewards!)
-    const contextualWarnings = (tx.warnings || []).filter((w) => !/^Unspent HYPE above actual leg/i.test(w));
+    // 3. Contextual alerts + Harvest-before-Redeem/Sell CTA (only shown when atomic previewRedeem proves real rewards!)
+    const contextualWarnings = (tx.warnings || []).filter(
+      (w) => !/^Unspent HYPE above actual leg/i.test(w) && !/^Atomic 1-tx execution via Multicall3/i.test(w)
+    );
     const warnHtml = contextualWarnings
       .map((w) => {
-        const isHarvestWarn = /^Harvest before redeeming/i.test(w);
+        const isHarvestWarn = /^Harvest before (redeeming|selling)/i.test(w);
         const harvestAction =
-          isHarvestWarn && tx.action === "redeem" && tx.canHarvestFirst
+          isHarvestWarn && (tx.action === "redeem" || tx.action === "zapOut") && tx.canHarvestFirst
             ? `<div style="margin-top:8px;"><button type="button" class="tx-mini-btn harvest-first-btn" data-addr="${escHtml(tx.composite)}" data-sym="${escHtml(tx.symbol || "")}">Harvest rewards first →</button></div>`
             : "";
         return `<div class="tx-inline-note ${isHarvestWarn ? "is-warn" : ""}"><span class="tx-note-dot"></span><div><span>${escHtml(w)}</span>${harvestAction}</div></div>`;
@@ -2107,6 +2402,18 @@
     const shortContract = (tx.contractLabel || "Official Contract").replace(/^Official Montra\s+/i, "");
     const explorerAddrUrl = `https://elysium.kinetiq.xyz/explorer/address/${encodeURIComponent(tx.to)}`;
     const hasHex = Boolean(tx.data);
+    const extraMetaRows =
+      tx.action === "zapBatch" && tx.compositeZap
+        ? `<div class="tx-meta-row">
+            <span class="tx-meta-k">Underlying Zap</span>
+            <span class="tx-meta-v">CompositeZapV3 · ${shortAddr(tx.compositeZap)}</span>
+          </div>`
+        : tx.action === "zapOut" && tx.needsApproval && tx.spender
+        ? `<div class="tx-meta-row">
+            <span class="tx-meta-k">Exact Spender</span>
+            <span class="tx-meta-v">CompositeZapV3 (${shortAddr(tx.spender)}) · exact ${fmtUnits(tx.shares)} ${escHtml(tx.symbol || "")}</span>
+          </div>`
+        : "";
     const verifyHtml = `
       <details class="tx-verify-accordion">
         <summary class="tx-verify-summary">
@@ -2126,6 +2433,7 @@
               <a href="${explorerAddrUrl}" target="_blank" rel="noopener noreferrer" class="tx-mini-btn">Explorer ↗</a>
             </span>
           </div>
+          ${extraMetaRows}
           <div class="tx-meta-row">
             <span class="tx-meta-k">Recipient</span>
             <span class="tx-meta-v">${tx.recipient ? escHtml(shortAddr(tx.recipient)) : "Withheld in preview mode"}</span>
@@ -2161,17 +2469,36 @@
     // Bind interactive controls inside modal
     $("txDrawerBody").querySelectorAll(".retry-slip-btn").forEach((b) => {
       b.addEventListener("click", () => {
+        if (state.txSubmitting) return;
         const bps = Number(b.dataset.bps);
         if (!Number.isFinite(bps) || !state.drawerContext) return;
+        const ctx = state.drawerContext;
+        if (ctx.action === "zapOut") {
+          openZapOutDrawer(ctx.compositeAddr, ctx.symbol, ctx.walletAddr, ctx.sharesPct || 100, bps);
+          return;
+        }
         state.slippageBps = bps;
         document.querySelectorAll("#slipTray .slip-btn").forEach((sBtn) => {
           sBtn.classList.toggle("is-active", Number(sBtn.dataset.slip) === bps);
         });
         syncSliderThumb($("slipTray"), ".tray-thumb", ".tray-btn.is-active");
-        if (state.txQueue.length > 0) loadCurrentQueueStep(bps);
-        else openSingleZapInDrawer(state.drawerContext.compositeAddr, state.drawerContext.symbol, state.drawerContext.hypeAmount, bps, Boolean(state.drawerContext.fromPlan), state.drawerContext.extraNote);
+        if (ctx.action === "zapBatch") {
+          openAtomicZapBatchDrawer(ctx.steps, bps);
+        } else if (state.txQueue.length > 0) {
+          loadCurrentQueueStep(bps);
+        } else {
+          openSingleZapInDrawer(ctx.compositeAddr, ctx.symbol, ctx.hypeAmount, bps, Boolean(ctx.fromPlan), ctx.extraNote);
+        }
       });
     });
+
+    const switchRedeemBtn = $("txDrawerBody").querySelector(".switch-redeem-btn");
+    if (switchRedeemBtn && tx.action === "zapOut") {
+      switchRedeemBtn.addEventListener("click", () => {
+        if (state.txSubmitting) return;
+        openRedeemDrawer(tx.composite, tx.symbol, tx.wallet || state.connectedWallet, tx.sharesPct || 100);
+      });
+    }
 
     const harvestFirstBtn = $("txDrawerBody").querySelector(".harvest-first-btn");
     if (harvestFirstBtn) {
@@ -2207,7 +2534,7 @@
 
     const confirmBtn = $("confirmTxBtn");
     const stepSuffix = state.txQueue.length > 1 ? ` (${state.txQueueIdx + 1}/${state.txQueue.length})` : "";
-    const verb = tx.action === "zapIn" ? `Zap ${tx.symbol || ""}` : tx.action === "redeem" ? "Redeem" : "Harvest";
+    const verb = getTxActionVerb(tx);
     const stepAlreadyDone = state.txQueue.length > 0 && state.txQueueDone.has(state.txQueueIdx);
 
     if (stepAlreadyDone) {
@@ -2219,17 +2546,23 @@
         sim.routeOk === false
           ? isLiquidityCap
             ? "Lower size — insufficient liquidity"
+            : isExtremeImpact
+            ? "Blocked — use Redeem in-kind"
             : "Raise slippage to simulate"
+          : tx.action === "zapBatch"
+          ? "Connect wallet to Atomic Zap"
           : `Connect wallet to ${verb.split(" ")[0]}${stepSuffix}`;
     } else if (!tx.signable || !tx.data || sim.ok === false) {
       confirmBtn.disabled = true;
       confirmBtn.textContent = sim.insufficientFunds
         ? "Insufficient HYPE balance"
+        : isExtremeImpact
+        ? "Blocked — use Redeem in-kind"
         : isLiquidityCap
-          ? "Lower size — insufficient liquidity"
-          : sim.routeOk === false
-            ? "Simulation failed — raise slippage"
-            : "Simulation failed";
+        ? "Lower size — insufficient liquidity"
+        : sim.routeOk === false
+        ? "Simulation failed — raise slippage"
+        : "Simulation failed";
     } else {
       confirmBtn.disabled = false;
       confirmBtn.textContent = `Confirm & ${verb}${stepSuffix}`;
@@ -2287,6 +2620,77 @@
     } catch (err) {
       if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
       $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Redeem preview unavailable</div><div class="notice-detail">${escHtml(err.message)}</div></div>`;
+      $("confirmTxBtn").disabled = true;
+      $("confirmTxBtn").textContent = "Unavailable";
+    }
+  }
+
+  async function openZapOutDrawer(compositeAddr, symbol, walletAddr, sharesPct = 100, overrideSlippageBps = null) {
+    if (!walletAddr) return;
+    const usedSlippage = overrideSlippageBps !== null ? Number(overrideSlippageBps) : Number(state.slippageBps || 150);
+    state.txQueue = [];
+    state.txQueueAccount = null;
+    state.drawerContext = {
+      action: "zapOut",
+      compositeAddr,
+      symbol,
+      walletAddr,
+      sharesPct,
+      slippageBps: usedSlippage,
+    };
+    openDrawerShell("OFFICIAL MONTRA COMPOSITEZAPV3 · ZAPOUT", `Sell ${symbol} → HYPE`, false);
+    const reqId = ++state.drawerRequestId;
+    try {
+      const tx = await apiPost("/api/tx/zap-out", {
+        compositeAddress: compositeAddr,
+        walletAddress: walletAddr,
+        sharesPct,
+        slippageBps: usedSlippage,
+      });
+      if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
+      const step1Class = tx.needsApproval ? "is-active" : "is-done";
+      const step1Dot = tx.needsApproval ? "1" : "✓";
+      const step2Class = tx.needsApproval ? "" : "is-active";
+      const stepBannerHtml = `
+        <div class="tx-step-banner" aria-label="2-step exit progress">
+          <div class="tx-step-chip ${step1Class}">
+            <span class="tx-step-dot">${step1Dot}</span>
+            <span>Approve exact ${escHtml(symbol)}</span>
+          </div>
+          <div class="tx-step-chip ${step2Class}">
+            <span class="tx-step-dot">2</span>
+            <span>Sell directly to HYPE</span>
+          </div>
+        </div>`;
+      const controlsHtml = `
+        <div class="tx-sell-controls">
+          <div class="recessed-tray" id="zapOutPctPills" role="group" aria-label="Share percentage">
+            ${[25, 50, 100]
+              .map((p) => `<button type="button" class="tray-btn ${p === Number(sharesPct) ? "is-active" : ""}" data-zpct="${p}">${p}%</button>`)
+              .join("")}
+          </div>
+          <div class="recessed-tray" id="zapOutSlipPills" role="group" aria-label="Exit slippage">
+            ${[100, 150, 250, 500]
+              .map((bps) => `<button type="button" class="tray-btn ${bps === usedSlippage ? "is-active" : ""}" data-zslip="${bps}">${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 1)}%</button>`)
+              .join("")}
+          </div>
+        </div>`;
+      renderDrawerPayload(tx, `${stepBannerHtml}${controlsHtml}`);
+      document.querySelectorAll("#zapOutPctPills button").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (state.txSubmitting) return;
+          openZapOutDrawer(compositeAddr, symbol, walletAddr, Number(b.dataset.zpct), usedSlippage);
+        });
+      });
+      document.querySelectorAll("#zapOutSlipPills button").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (state.txSubmitting) return;
+          openZapOutDrawer(compositeAddr, symbol, walletAddr, sharesPct, Number(b.dataset.zslip));
+        });
+      });
+    } catch (err) {
+      if (reqId !== state.drawerRequestId || !isDrawerOpen()) return;
+      $("txDrawerBody").innerHTML = `<div class="notice-card sev-high"><div class="notice-title">Sell to HYPE unavailable</div><div class="notice-detail">${escHtml(err.message)}</div></div>`;
       $("confirmTxBtn").disabled = true;
       $("confirmTxBtn").textContent = "Unavailable";
     }
@@ -2475,27 +2879,41 @@
       }
 
       if (receipt && receipt.status === "0x1") {
-        $("txDrawerStatus").innerHTML = `Confirmed on Elysium! ${txLink}`;
-        toast(`Confirmed on-chain: ${shortAddr(txHash)}`, "ok");
         btn.disabled = true;
-        btn.textContent = "Confirmed ✓";
         state.txSubmitting = false;
 
-        // Refresh wallet holdings in background
-        syncConnectedWalletData(liveAcc, state.activeTab === "xray");
-
-        // Mark step ✓ ONLY after on-chain receipt status === 0x1!
-        if (state.txQueue.length > 0) {
-          state.txQueueAccount = liveAcc.toLowerCase();
-          state.txQueueDone.add(stepIdxAtSubmit);
-          renderQueueStepper();
-          const nextIdx = state.txQueue.findIndex((_, i) => !state.txQueueDone.has(i));
-          if (nextIdx !== -1) {
+        if (tx.action === "zapOut" && tx.step === "approve") {
+          const ctxSnap = state.drawerContext ? { ...state.drawerContext } : null;
+          $("txDrawerStatus").innerHTML = `Step 1/2 Approved! Loading Step 2/2 (Sell ${escHtml(tx.symbol || "")} → HYPE)… ${txLink}`;
+          toast(`Approved exact ${tx.symbol || "shares"}! Preparing Step 2/2 (Sell → HYPE)…`, "ok");
+          btn.textContent = "Approved ✓ — Step 2/2…";
+          if (ctxSnap && ctxSnap.action === "zapOut") {
             setTimeout(() => {
-              if (!isDrawerOpen() || state.txSubmitting) return;
-              state.txQueueIdx = nextIdx;
-              loadCurrentQueueStep();
-            }, 1100);
+              if (reqIdAtSubmit !== state.drawerRequestId || !isDrawerOpen() || state.txSubmitting) return;
+              openZapOutDrawer(ctxSnap.compositeAddr, ctxSnap.symbol, liveAcc, ctxSnap.sharesPct || 100, ctxSnap.slippageBps);
+            }, 900);
+          }
+        } else {
+          $("txDrawerStatus").innerHTML = `Confirmed on Elysium! ${txLink}`;
+          toast(`Confirmed on-chain: ${shortAddr(txHash)}`, "ok");
+          btn.textContent = "Confirmed ✓";
+
+          // Refresh wallet holdings in background
+          syncConnectedWalletData(liveAcc, state.activeTab === "xray");
+
+          // Mark step ✓ ONLY after on-chain receipt status === 0x1!
+          if (state.txQueue.length > 0) {
+            state.txQueueAccount = liveAcc.toLowerCase();
+            state.txQueueDone.add(stepIdxAtSubmit);
+            renderQueueStepper();
+            const nextIdx = state.txQueue.findIndex((_, i) => !state.txQueueDone.has(i));
+            if (nextIdx !== -1) {
+              setTimeout(() => {
+                if (reqIdAtSubmit !== state.drawerRequestId || !isDrawerOpen() || state.txSubmitting) return;
+                state.txQueueIdx = nextIdx;
+                loadCurrentQueueStep();
+              }, 1100);
+            }
           }
         }
       } else if (receipt && receipt.status === "0x0") {
@@ -2518,7 +2936,7 @@
       if (state.pendingTx && state.pendingTx.signable) {
         btn.disabled = false;
         const stepSuffix = state.txQueue.length > 1 ? ` (${state.txQueueIdx + 1}/${state.txQueue.length})` : "";
-        const verb = tx.action === "zapIn" ? `Zap ${tx.symbol || ""}` : tx.action === "redeem" ? "Redeem" : "Harvest";
+        const verb = getTxActionVerb(tx);
         btn.textContent = `Confirm & ${verb}${stepSuffix}`;
       }
     }

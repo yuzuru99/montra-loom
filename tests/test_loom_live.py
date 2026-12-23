@@ -270,7 +270,127 @@ def run_all() -> None:
     print(
         f"[PASS] Market Flow Feed: {fl['counts']['total']} events, {len(fl['lookalikeComposites'])} house lookalikes flagged"
     )
-    print("\nALL MONTRA LOOM v11.2 LIVE VERIFICATION TESTS PASSED.")
+
+    # 11. Verify Official CompositeZapV3.zapOut (Direct Exit to HYPE, exact ERC-20 approve, extreme-impact guard)
+    from backend.rpc_engine import (
+        MULTICALL3_ADDRESS,
+        SEL_AGGREGATE3_VALUE,
+        decode_aggregate3_result,
+        encode_aggregate3_value,
+        keccak256,
+    )
+
+    for bad_addr in ("0x0000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000000"):
+        try:
+            eng.build_zap_out_tx(BEDROCK, bad_addr, shares_pct=25.0, slippage_bps=150)
+            raise AssertionError(f"zapOut MUST reject zero/burn address {bad_addr}")
+        except ValueError:
+            pass
+
+    tx_out = eng.build_zap_out_tx(BEDROCK, CREATOR_WALLET, shares_pct=25.0, slippage_bps=150)
+    assert tx_out["action"] == "zapOut"
+    assert tx_out["signable"] is True and tx_out["simulation"]["ok"] is True
+    assert tx_out["expectedHypeOut"] > 0 and tx_out["minHypeOut"] > 0
+    assert tx_out["minHypeOut"] <= tx_out["expectedHypeOut"]
+    assert tx_out["estGasCostHype"] and tx_out["estGasCostHype"] > 0
+    assert tx_out["hasUnharvestedRewards"] is False, "BEDROCK has 0 live harvest delta -> zapOut must NOT show false harvest warning"
+    if tx_out["needsApproval"]:
+        assert tx_out["step"] == "approve"
+        assert tx_out["to"].lower() == BEDROCK.lower()
+        assert tx_out["data"].startswith("0x095ea7b3"), "Step 1 must encode ERC-20 approve"
+        # Ensure exact share approval, NEVER unlimited uint256.max (ffff...)
+        assert not tx_out["data"].lower().endswith("f" * 64), "Approval MUST be exact shares, NEVER unlimited!"
+    print(
+        f"[PASS] Official CompositeZapV3.zapOut (BEDROCK 25%): step={tx_out['step']}, "
+        f"{tx_out['shares']:.4f} sh -> sim {tx_out['expectedHypeOut']:.5f} HYPE (min {tx_out['minHypeOut']:.5f}, {tx_out['vsNavPct']:+.2f}% vs NAV)"
+    )
+
+    # Verify <= -15% extreme-impact pool crash is hard-blocked on zapOut
+    orig_get_comp2 = eng.client.get_composite
+    try:
+        def _inflated_nav(addr, bypass_cache=False):
+            d = orig_get_comp2(addr, bypass_cache=bypass_cache)
+            if addr.lower() == BEDROCK.lower():
+                d = dict(d)
+                d["value"] = {**(d.get("value") or {}), "hype": float((d.get("value") or {})["hype"]) * 1.30}
+            return d
+        eng.client.get_composite = _inflated_nav
+        tx_out_block = eng.build_zap_out_tx(BEDROCK, CREATOR_WALLET, shares_pct=25.0, slippage_bps=150)
+        assert tx_out_block["signable"] is False and tx_out_block["data"] is None
+        assert (tx_out_block["simulation"].get("decodedError") or {}).get("code") == "ExtremeImpact"
+    finally:
+        eng.client.get_composite = orig_get_comp2
+    print("[PASS] zapOut extreme-impact guard: <= -15% below NAV hard-blocked (ExtremeImpact)")
+
+    # 12. Verify 1-Signature Atomic Multi-Basket Zap (Multicall3.aggregate3Value -> CompositeZapV3.zapIn)
+    megacap_addr = next(f["address"] for f in ov["flagships"] if f["symbol"] == "MEGACAP")
+    ao_items = [
+        {"compositeAddress": BEDROCK, "hypeAmount": 0.035},
+        {"compositeAddress": megacap_addr, "hypeAmount": 0.040},
+        {"compositeAddress": elon_addr, "hypeAmount": 0.025},
+    ]
+    for bad_addr in ("0x0000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000000"):
+        try:
+            eng.build_zap_batch_tx(ao_items, bad_addr, slippage_bps=150)
+            raise AssertionError(f"zapBatch MUST reject zero/burn recipient {bad_addr}")
+        except ValueError:
+            pass
+
+    tx_b_prev = eng.build_zap_batch_tx(ao_items, None, slippage_bps=150)
+    assert tx_b_prev["action"] == "zapBatch" and tx_b_prev["atomic"] is True
+    assert tx_b_prev["previewOnly"] is True and tx_b_prev["signable"] is False and tx_b_prev["data"] is None
+    assert tx_b_prev["to"].lower() == MULTICALL3_ADDRESS.lower()
+    assert tx_b_prev["simulation"]["routeOk"] is True and tx_b_prev["quotedFromPool"] is True
+    assert 1.45 <= tx_b_prev["effectiveCapPct"] <= 1.55, f"Batch cap mismatch: +{tx_b_prev['effectiveCapPct']}%"
+    assert tx_b_prev["estGasCostHype"] and tx_b_prev["estGasCostHype"] > 0
+
+    # Connected 3-basket atomic batch + live on-chain 0-wei retained & recipient refund proof via Multicall3
+    tx_b_conn = eng.build_zap_batch_tx(ao_items, CREATOR_WALLET, slippage_bps=150, sender_address=CREATOR_WALLET)
+    assert tx_b_conn["data"] is not None and tx_b_conn["data"].startswith("0x" + SEL_AGGREGATE3_VALUE.hex())
+    assert tx_b_conn["basketCount"] == 3 and tx_b_conn["to"].lower() == MULTICALL3_ADDRESS.lower()
+
+    sel_get_eth_bal = keccak256(b"getEthBalance(address)")[:4]
+    mc3_bal_cd = sel_get_eth_bal + bytes.fromhex(MULTICALL3_ADDRESS[2:].lower().zfill(64))
+    rec_bal_cd = sel_get_eth_bal + bytes.fromhex(CREATOR_WALLET[2:].lower().zfill(64))
+    batch_val_wei = int(tx_b_conn["value"], 16)
+    proof_cd = encode_aggregate3_value([
+        (MULTICALL3_ADDRESS, False, 0, mc3_bal_cd),
+        (MULTICALL3_ADDRESS, False, 0, rec_bal_cd),
+        (MULTICALL3_ADDRESS, False, batch_val_wei, bytes.fromhex(tx_b_conn["data"][2:])),
+        (MULTICALL3_ADDRESS, False, 0, mc3_bal_cd),
+        (MULTICALL3_ADDRESS, False, 0, rec_bal_cd),
+    ])
+    proof_hex = eng.rpc.call(
+        "eth_call",
+        [{"to": MULTICALL3_ADDRESS, "data": proof_cd, "value": hex(batch_val_wei)}, "latest"],
+    )
+    proof_res = decode_aggregate3_result(proof_hex)
+    assert all(ok for ok, _ in proof_res), "Atomic 0-wei proof eth_call failed!"
+    mc3_before = int.from_bytes(proof_res[0][1][:32], "big")
+    rec_before = int.from_bytes(proof_res[1][1][:32], "big")
+    mc3_after = int.from_bytes(proof_res[3][1][:32], "big")
+    rec_after = int.from_bytes(proof_res[4][1][:32], "big")
+    # Outer eth_call credits msg.value (batch_val_wei) to Multicall3 on entry before sub-call 0 runs:
+    retained_wei = mc3_after - (mc3_before - batch_val_wei)
+    assert retained_wei == 0, f"Multicall3 retained {retained_wei} wei!"
+    assert rec_after > rec_before, "Expected unspent HYPE auto-refund directly to recipient!"
+    refund_hype = (rec_after - rec_before) / 1e18
+
+    # 4-basket shared-pool atomic stress test (AI & Tech 25 HYPE: BEDROCK + MEGACAP + COMPUTE + ELON)
+    ai_items = [
+        {"compositeAddress": BEDROCK, "hypeAmount": 2.5},
+        {"compositeAddress": megacap_addr, "hypeAmount": 7.5},
+        {"compositeAddress": compute_addr, "hypeAmount": 7.5},
+        {"compositeAddress": elon_addr, "hypeAmount": 7.5},
+    ]
+    tx_b_4 = eng.build_zap_batch_tx(ai_items, None, slippage_bps=150)
+    assert tx_b_4["simulation"]["routeOk"] is True and tx_b_4["quotedFromPool"] is True, f"4-basket 25 HYPE failed: {tx_b_4['simulation']}"
+    assert 1.45 <= tx_b_4["effectiveCapPct"] <= 1.55
+    print(
+        f"[PASS] 1-Tx Atomic Batch (Multicall3): 3-basket 0.1 HYPE (0 wei stuck, +{refund_hype:.5f} HYPE refunded to recipient) "
+        f"& 4-basket 25 HYPE shared-pool stress (sim={tx_b_4['simulatedCostHype']:.4f}, cap=+{tx_b_4['effectiveCapPct']:.2f}%) OK"
+    )
+    print("\nALL MONTRA LOOM v12 LIVE VERIFICATION TESTS PASSED.")
 
 
 if __name__ == "__main__":

@@ -14,18 +14,29 @@ from .montra_client import MontraClient
 from .rpc_engine import (
     BURN_SENTINEL_ADDRESSES,
     ELYSIUM_EXPLORER_URL,
+    MULTICALL3_ADDRESS,
     SIMULATION_DUMMY_RECIPIENT,
     WHYPE_ADDRESS,
     ElysiumRPC,
+    ElysiumRPCError,
     checksum_address,
+    decode_address_array,
+    decode_aggregate3_result,
+    decode_revert_error,
+    decode_uint256_array,
+    decode_zap_out_result,
+    encode_aggregate3_value,
+    encode_allowance,
+    encode_approve,
     encode_harvest,
     encode_preview_redeem,
     encode_redeem,
     encode_zap_in,
-    decode_uint256_array,
+    encode_zap_out,
+    montra_recommended_gas,
     normalize_address,
+    oz_erc7201_allowance_slot,
     SEL_ASSETS,
-    decode_address_array,
 )
 
 NY_TZ = ZoneInfo("America/New_York")
@@ -1509,6 +1520,735 @@ class LoomEngine:
             "deadline": deadline,
             "legs": route_summary,
             "summary": f"Mint {shares_wei / 1e18:.4f} {detail.get('symbol')} via official CompositeZapV3 (sim. {display_cost_hype:.4f} HYPE, max cap {total_value_wei / 1e18:.4f} HYPE).",
+            "warnings": warnings,
+        }
+
+    def build_zap_out_tx(
+        self,
+        composite_address: str,
+        wallet_address: str,
+        shares_pct: float = 100.0,
+        slippage_bps: int = 150,
+    ) -> dict[str, Any]:
+        """Build & live-simulate CompositeZapV3.zapOut(Sell) (or exact ERC20.approve first when allowance < shares)."""
+        registry = self._require_verified_registry()
+        norm_comp = normalize_address(composite_address)
+        norm_wallet = normalize_address(wallet_address)
+        if norm_wallet in BURN_SENTINEL_ADDRESSES:
+            raise ValueError("Cannot sell composite shares for a zero or burn wallet address.")
+
+        shares_pct = max(1.0, min(100.0, float(shares_pct)))
+        slippage_bps = max(50, min(1000, int(slippage_bps)))
+        zap_addr = registry["compositeZap"]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_valid = pool.submit(self.rpc.verify_is_composite, registry["compositeFactory"], norm_comp)
+            f_scan = pool.submit(self.rpc.scan_wallet_composites, norm_wallet, [norm_comp])
+            f_detail = pool.submit(self.client.get_composite, norm_comp)
+            if not f_valid.result():
+                raise ValueError("Target address is not a verified Montra Composite in CompositeFactory.")
+            scan = f_scan.result()
+            detail = f_detail.result()
+
+        if detail.get("inKindOnly"):
+            raise ValueError(f"{detail.get('symbol')} is in-kind only — use Redeem in-kind instead of Sell to HYPE.")
+
+        holding = scan["holdings"].get(norm_comp)
+        if not holding or holding["balanceWei"] <= 0:
+            raise ValueError("Wallet holds 0 shares of this composite on Elysium Mainnet.")
+
+        full_bal = holding["balanceWei"]
+        shares_wei = full_bal if shares_pct >= 99.999 else int((full_bal * int(round(shares_pct * 100))) // 10000)
+        if shares_wei <= 0:
+            raise ValueError("Sell amount is too small.")
+
+        # Query exact on-chain previewRedeem(shares_wei), assets(), and live ERC-20 allowance(wallet, compositeZap)
+        mc = self.rpc.aggregate3([
+            (norm_comp, False, encode_preview_redeem(shares_wei)),
+            (norm_comp, False, SEL_ASSETS),
+            (norm_comp, False, encode_allowance(norm_wallet, zap_addr)),
+        ])
+        min_assets = decode_uint256_array(mc[0][1])
+        onchain_assets = [a.lower() for a in decode_address_array(mc[1][1])]
+        live_allowance_wei = int.from_bytes(mc[2][1][:32], "big") if len(mc[2][1]) >= 32 else 0
+        if not min_assets or len(min_assets) != len(onchain_assets):
+            raise ValueError("On-chain previewRedeem did not return asset outputs.")
+
+        needs_approval = live_allowance_wei < shares_wei
+        rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
+        routes: list[list[dict[str, Any]]] = []
+        leg_symbols: list[str] = []
+        leg_decimals: list[int] = []
+        hop_descs: list[str] = []
+        in_kind_legs: list[str] = []
+
+        for asset_addr in onchain_assets:
+            rec = rec_map.get(asset_addr, {})
+            sym = rec.get("symbol") or asset_addr[:8]
+            dec = int(rec.get("decimals") or 18)
+            leg_symbols.append(sym)
+            leg_decimals.append(dec)
+            if asset_addr == WHYPE_ADDRESS.lower():
+                routes.append([])
+                hop_descs.append("Direct WHYPE → HYPE unwrap")
+            else:
+                hops = (rec.get("route") or {}).get("hops") or []
+                if hops:
+                    routes.append([
+                        {
+                            "currency0": h["currency0"],
+                            "currency1": h["currency1"],
+                            "fee": int(h["fee"]),
+                            "tickSpacing": int(h["tickSpacing"]),
+                            "hooks": h["hooks"],
+                        }
+                        for h in hops
+                    ])
+                    hop_descs.append(f"{len(hops)}-hop Uniswap v4 → HYPE")
+                else:
+                    routes.append([])
+                    hop_descs.append("Returned in-kind (no HYPE pool)")
+                    in_kind_legs.append(sym)
+
+        now_ts = int(time.time())
+        deadline = now_ts + 600
+        allowance_slot = oz_erc7201_allowance_slot(norm_wallet, zap_addr)
+        state_override = {norm_comp: {"stateDiff": {allowance_slot: "0x" + hex(shares_wei)[2:].zfill(64)}}}
+
+        # Pass 1: Live on-chain zapOut quote (with allowance override if not yet approved) + atomic harvest check in parallel
+        quote_cd = encode_zap_out(
+            composite=norm_comp,
+            shares_wei=shares_wei,
+            skip_mask=0,
+            min_assets=min_assets,
+            routes=routes,
+            min_out=[0] * len(onchain_assets),
+            to=norm_wallet,
+            deadline=deadline,
+        )
+
+        def _run_quote() -> tuple[list[int] | None, list[int] | None, dict[str, Any] | None]:
+            try:
+                if needs_approval:
+                    q_hex = self.rpc.call_public_override(
+                        "eth_call",
+                        [{"from": norm_wallet, "to": zap_addr, "data": quote_cd}, "latest", state_override],
+                    )
+                else:
+                    q_hex = self.rpc.call(
+                        "eth_call",
+                        [{"from": norm_wallet, "to": zap_addr, "data": quote_cd}, "latest"],
+                    )
+                amts, outs = decode_zap_out_result(q_hex)
+                if len(outs) == len(onchain_assets):
+                    return amts, outs, None
+                return None, None, {"code": "EmptyQuote", "message": "Live zapOut quote returned empty outputs."}
+            except ElysiumRPCError as exc:
+                return None, None, decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
+
+        claim_mask = int(detail.get("claimMask") or 0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_quote = pool.submit(_run_quote)
+            f_harv = pool.submit(self.rpc.check_unharvested_rewards, norm_comp, shares_wei, claim_mask)
+            redeemed_amts, quoted_outs_wei, quote_err = f_quote.result()
+            harvest_delta = f_harv.result()
+
+        val_info = detail.get("value") or {}
+        nav_hype = _safe_float(val_info.get("hype"))
+        nav_usd = _safe_float(val_info.get("usd"))
+        hype_usd = (nav_usd / nav_hype) if (nav_usd > 0 and nav_hype > 0) else 0.0
+        nav_value_hype = (shares_wei / 1e18) * nav_hype if nav_hype > 0 else 0.0
+
+        # Compute per-leg minOut[] per official Montra /docs/integrate:
+        # WHYPE unwraps 1:1 -> minAssets[i]; empty non-WHYPE route -> 0 (in-kind); routed -> quoted_out * (1 - slippage)
+        min_out: list[int] = []
+        leg_rows: list[dict[str, Any]] = []
+        for idx, asset_addr in enumerate(onchain_assets):
+            q_out = quoted_outs_wei[idx] if quoted_outs_wei is not None else 0
+            if asset_addr == WHYPE_ADDRESS.lower():
+                m_out = min_assets[idx]
+            elif not routes[idx]:
+                m_out = 0
+            else:
+                m_out = (q_out * (10000 - slippage_bps)) // 10000
+            min_out.append(m_out)
+            dec = leg_decimals[idx]
+            redeemed_units = (redeemed_amts[idx] if redeemed_amts else min_assets[idx]) / (10**dec)
+            leg_rows.append({
+                "symbol": leg_symbols[idx],
+                "redeemedUnits": round(redeemed_units, 6),
+                "expectedHype": round(q_out / 1e18, 6) if quoted_outs_wei is not None else None,
+                "minHype": round(m_out / 1e18, 6),
+                "route": hop_descs[idx],
+                "inKind": bool(asset_addr != WHYPE_ADDRESS.lower() and not routes[idx]),
+            })
+
+        expected_hype_out = round(sum(quoted_outs_wei) / 1e18, 6) if quoted_outs_wei is not None else 0.0
+        min_hype_out = round(sum(min_out) / 1e18, 6)
+        vs_nav_pct = (
+            round(((expected_hype_out - nav_value_hype) / nav_value_hype) * 100.0, 2)
+            if (quoted_outs_wei is not None and nav_value_hype > 0)
+            else 0.0
+        )
+        extreme_below_nav = bool(quoted_outs_wei is not None and nav_value_hype > 0 and vs_nav_pct <= -15.0)
+
+        zap_out_calldata = encode_zap_out(
+            composite=norm_comp,
+            shares_wei=shares_wei,
+            skip_mask=0,
+            min_assets=min_assets,
+            routes=routes,
+            min_out=min_out,
+            to=norm_wallet,
+            deadline=deadline,
+        )
+        gas_price_wei = registry.get("gasPriceWei")
+
+        # Pass 2: Simulate the exact transaction the user will sign next!
+        est_zapout_gas_hype: float | None = None
+        if quote_err is not None:
+            sim: dict[str, Any] = {
+                "ok": False,
+                "routeOk": False,
+                "senderOk": False,
+                "senderChecked": True,
+                "insufficientFunds": bool(quote_err.get("insufficientFunds")),
+                "estimatedGas": None,
+                "gasLimit": None,
+                "gasLimitDec": None,
+                "gasPriceWei": gas_price_wei,
+                "gasPriceGwei": registry.get("gasPriceGwei"),
+                "estGasCostHype": None,
+                "decodedError": quote_err,
+                "message": quote_err.get("message") or "Live zapOut simulation reverted on Elysium.",
+            }
+            step = "approve" if needs_approval else "sell"
+            tx_to = checksum_address(norm_comp) if needs_approval else zap_addr
+            tx_data = None
+        elif extreme_below_nav:
+            err_msg = (
+                f"Pool exit value ({expected_hype_out:.4f} HYPE) is {vs_nav_pct:.1f}% below basket NAV "
+                f"({nav_value_hype:.4f} HYPE). Blocked to protect you from extreme pool impact — use Redeem in-kind instead."
+            )
+            sim = {
+                "ok": False,
+                "routeOk": False,
+                "senderOk": False,
+                "senderChecked": True,
+                "insufficientFunds": False,
+                "estimatedGas": None,
+                "gasLimit": None,
+                "gasLimitDec": None,
+                "gasPriceWei": gas_price_wei,
+                "gasPriceGwei": registry.get("gasPriceGwei"),
+                "estGasCostHype": None,
+                "decodedError": {"code": "ExtremeImpact", "message": err_msg},
+                "message": err_msg,
+            }
+            step = "approve" if needs_approval else "sell"
+            tx_to = checksum_address(norm_comp) if needs_approval else zap_addr
+            tx_data = None
+        elif needs_approval:
+            step = "approve"
+            tx_to = checksum_address(norm_comp)
+            tx_data = encode_approve(zap_addr, shares_wei)
+            # Simulate approve directly on Montra RPC + verify final zapOut calldata with allowance override
+            def _verify_final_zapout() -> tuple[bool, int | None, dict[str, Any] | None]:
+                try:
+                    self.rpc.call_public_override(
+                        "eth_call",
+                        [{"from": norm_wallet, "to": zap_addr, "data": zap_out_calldata}, "latest", state_override],
+                    )
+                    z_gas = None
+                    try:
+                        gh = self.rpc.call_public_override(
+                            "eth_estimateGas",
+                            [{"from": norm_wallet, "to": zap_addr, "data": zap_out_calldata}, "latest", state_override],
+                        )
+                        z_gas = int(gh, 16) if gh else None
+                    except Exception:
+                        z_gas = None
+                    return True, z_gas, None
+                except ElysiumRPCError as exc:
+                    return False, None, decode_revert_error(exc.rpc_error, leg_symbols=leg_symbols)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_app = pool.submit(
+                    self.rpc.simulate_tx,
+                    norm_comp,
+                    tx_data,
+                    0,
+                    norm_wallet,
+                    None,
+                    False,
+                    True,
+                    gas_price_wei,
+                )
+                f_zver = pool.submit(_verify_final_zapout)
+                app_sim = f_app.result()
+                z_ok, z_gas, z_err = f_zver.result()
+
+            if not z_ok and z_err:
+                sim = {
+                    **app_sim,
+                    "ok": False,
+                    "routeOk": False,
+                    "decodedError": z_err,
+                    "message": z_err.get("message") or "zapOut simulation reverted on Elysium.",
+                }
+                tx_data = None
+            else:
+                sim = app_sim
+                if z_gas and gas_price_wei:
+                    est_zapout_gas_hype = round((z_gas * gas_price_wei) / 1e18, 6)
+        else:
+            step = "sell"
+            tx_to = zap_addr
+            tx_data = zap_out_calldata
+            sim = self.rpc.simulate_tx(
+                to=zap_addr,
+                data=zap_out_calldata,
+                value_wei=0,
+                sender=norm_wallet,
+                leg_symbols=leg_symbols,
+                require_sender_for_route=True,
+                gas_price_wei=gas_price_wei,
+            )
+
+        est_gas_hype = sim.get("estGasCostHype")
+        display_gas_hype = (
+            round(est_gas_hype + est_zapout_gas_hype, 6)
+            if (needs_approval and est_gas_hype is not None and est_zapout_gas_hype is not None)
+            else est_gas_hype
+        )
+        est_gas_usd = round(display_gas_hype * hype_usd, 4) if (display_gas_hype is not None and hype_usd > 0) else None
+        gas_to_value_pct = (
+            round((display_gas_hype / expected_hype_out) * 100.0, 1)
+            if (display_gas_hype is not None and expected_hype_out > 0)
+            else None
+        )
+
+        has_unharvested = bool(harvest_delta["hasClaimableRewards"])
+        can_harvest_first = bool(has_unharvested and harvest_delta["safeMask"] > 0)
+        market_hours = get_us_market_status()
+        has_eq = any(is_equity_symbol(s) for s in leg_symbols)
+
+        warnings: list[str] = []
+        if has_unharvested:
+            warnings.append(
+                f"Harvest before selling: {detail.get('symbol')} has live claimable rewards that increase your payout. "
+                "Any unharvested rewards when you sell go to remaining holders."
+            )
+        if not extreme_below_nav and quoted_outs_wei is not None and vs_nav_pct <= -3.0:
+            warnings.append(
+                f"Pool exit below NAV: live Uniswap v4 exit ({expected_hype_out:.4f} HYPE) is {vs_nav_pct:.2f}% below basket NAV "
+                f"({nav_value_hype:.4f} HYPE). Consider a smaller tranche or Redeem in-kind."
+            )
+        if in_kind_legs:
+            warnings.append(f"Unrouted legs ({', '.join(in_kind_legs)}) will be sent to your wallet in-kind alongside HYPE.")
+        if display_gas_hype is not None and expected_hype_out > 0:
+            gas_usd_str = f" (≈ ${est_gas_usd:.3f})" if est_gas_usd is not None else ""
+            if display_gas_hype >= expected_hype_out:
+                warnings.append(
+                    f"Gas exceeds payout: estimated network gas (~{display_gas_hype:.5f} HYPE{gas_usd_str}) is larger than the {expected_hype_out:.4f} HYPE payout."
+                )
+            elif gas_to_value_pct is not None and gas_to_value_pct >= 15.0:
+                warnings.append(
+                    f"High gas overhead: estimated network gas (~{display_gas_hype:.5f} HYPE{gas_usd_str}) is ~{gas_to_value_pct:.0f}% of your HYPE payout."
+                )
+        if has_eq and not market_hours["isRegularOpen"]:
+            warnings.append(f"{market_hours['label']}: equity pool spreads may be wider right now.")
+
+        return {
+            "action": "zapOut",
+            "step": step,
+            "needsApproval": needs_approval,
+            "signable": bool(sim["ok"] and tx_data is not None),
+            "builtAt": now_ts,
+            "chainId": registry["chainId"],
+            "to": tx_to,
+            "spender": zap_addr,
+            "zapContract": zap_addr,
+            "recipient": checksum_address(norm_wallet),
+            "wallet": checksum_address(norm_wallet),
+            "sender": checksum_address(norm_wallet),
+            "composite": checksum_address(norm_comp),
+            "symbol": detail.get("symbol"),
+            "value": "0x0",
+            "data": tx_data,
+            "calldataBytes": (len(tx_data) - 2) // 2 if tx_data else 0,
+            "estimatedGas": sim["estimatedGas"],
+            "gasLimit": sim["gasLimit"],
+            "gasLimitDec": sim["gasLimitDec"],
+            "gasPriceGwei": sim.get("gasPriceGwei") or registry.get("gasPriceGwei"),
+            "estGasCostHype": display_gas_hype,
+            "approveGasHype": est_gas_hype if needs_approval else 0.0,
+            "estZapOutGasHype": est_zapout_gas_hype if needs_approval else est_gas_hype,
+            "estGasCostUsd": est_gas_usd,
+            "gasToValuePct": gas_to_value_pct,
+            "simulation": sim,
+            "hasUnharvestedRewards": has_unharvested,
+            "canHarvestFirst": can_harvest_first,
+            "verifiedContract": True,
+            "contractLabel": (
+                f"Step 1/2: Exact ERC-20 Approve ({detail.get('symbol')}) → CompositeZapV3"
+                if needs_approval
+                else "Step 2/2: Official Montra CompositeZapV3.zapOut"
+            ),
+            "registryProof": registry["registry"],
+            "shares": round(shares_wei / 1e18, 6),
+            "sharesWei": str(shares_wei),
+            "sharesPct": shares_pct,
+            "slippageBps": slippage_bps,
+            "expectedHypeOut": expected_hype_out,
+            "minHypeOut": min_hype_out,
+            "navValueHype": round(nav_value_hype, 6),
+            "vsNavPct": vs_nav_pct,
+            "deadline": deadline,
+            "legs": leg_rows,
+            "summary": (
+                f"Approve exact {shares_wei / 1e18:.4f} {detail.get('symbol')} for CompositeZapV3, then sell directly for ≈ {expected_hype_out:.4f} HYPE."
+                if needs_approval
+                else f"Sell {shares_wei / 1e18:.4f} {detail.get('symbol')} via CompositeZapV3 directly for ≈ {expected_hype_out:.4f} HYPE (min {min_hype_out:.4f} HYPE)."
+            ),
+            "warnings": warnings,
+        }
+
+    def build_zap_batch_tx(
+        self,
+        items: list[dict[str, Any]],
+        recipient_address: str | None,
+        slippage_bps: int = 150,
+        sender_address: str | None = None,
+    ) -> dict[str, Any]:
+        """Build & live-simulate a 1-signature atomic multi-basket Zap via official Multicall3.aggregate3Value -> CompositeZapV3.zapIn."""
+        if not items or len(items) > 6:
+            raise ValueError("Atomic batch requires between 1 and 6 composites.")
+        if len(items) == 1:
+            return self.build_zap_in_tx(
+                composite_address=items[0]["compositeAddress"],
+                recipient_address=recipient_address,
+                hype_amount=float(items[0]["hypeAmount"]),
+                slippage_bps=slippage_bps,
+                sender_address=sender_address,
+            )
+
+        registry = self._require_verified_registry()
+        zap_addr = registry["compositeZap"]
+        is_preview = recipient_address is None or not str(recipient_address).strip()
+        if is_preview:
+            norm_to = SIMULATION_DUMMY_RECIPIENT
+            norm_sender = None
+        else:
+            norm_to = normalize_address(recipient_address)
+            if norm_to in BURN_SENTINEL_ADDRESSES:
+                raise ValueError("Refusing to build atomic Zap calldata for a zero or burn recipient address. Connect a real wallet.")
+            norm_sender = normalize_address(sender_address) if sender_address else norm_to
+
+        slippage_bps = max(50, min(1000, int(slippage_bps)))
+        slip_mult = 1.0 + (slippage_bps / 10000.0)
+        now_ts = int(time.time())
+        deadline = now_ts + 600
+
+        # 1. Parallel verify + fetch metadata & on-chain assets() for every composite in the batch
+        def _prep_basket(raw_item: dict[str, Any]) -> dict[str, Any]:
+            norm_comp = normalize_address(raw_item["compositeAddress"])
+            amt = max(0.001, min(50000.0, float(raw_item["hypeAmount"])))
+            with ThreadPoolExecutor(max_workers=3) as sub:
+                f_valid = sub.submit(self.rpc.verify_is_composite, registry["compositeFactory"], norm_comp)
+                f_detail = sub.submit(self.client.get_composite, norm_comp)
+                f_assets = sub.submit(self.rpc.aggregate3, [(norm_comp, False, SEL_ASSETS)])
+                if not f_valid.result():
+                    raise ValueError(f"Address {norm_comp} is not a verified Montra Composite in CompositeFactory.")
+                detail = f_detail.result()
+                mc = f_assets.result()
+
+            if detail.get("inKindOnly"):
+                raise ValueError(f"{detail.get('symbol')} is in-kind only and cannot be zapped with HYPE.")
+            val_info = detail.get("value") or {}
+            nav_hype = _safe_float(val_info.get("hype"))
+            nav_usd = _safe_float(val_info.get("usd"))
+            if nav_hype <= 0:
+                raise ValueError(f"Composite NAV in HYPE is unavailable for {detail.get('symbol')}.")
+            hype_usd_local = (nav_usd / nav_hype) if nav_usd > 0 else 0.0
+
+            onchain_assets = [a.lower() for a in decode_address_array(mc[0][1])]
+            rec_map = {r["address"].lower(): r for r in (detail.get("recipe") or [])}
+            leg_weight_map = {l["address"].lower(): _safe_float(l.get("weightBps")) / 10000.0 for l in (detail.get("legs") or [])}
+            shares_wei = max(10**10, int((amt / nav_hype) * 1e18))
+
+            routes: list[list[dict[str, Any]]] = []
+            nav_est: list[float] = []
+            weights_pct: list[float] = []
+            hop_descs: list[str] = []
+            leg_syms: list[str] = []
+            quote_caps: list[int] = []
+            for asset_addr in onchain_assets:
+                rec = rec_map.get(asset_addr)
+                if not rec:
+                    raise ValueError(f"Missing route metadata for leg {asset_addr} in {detail.get('symbol')}.")
+                w_frac = leg_weight_map.get(asset_addr, 1.0 / max(1, len(onchain_assets)))
+                leg_est = amt * w_frac
+                nav_est.append(leg_est)
+                weights_pct.append(round(w_frac * 100.0, 2))
+                lsym = rec.get("symbol") or asset_addr[:8]
+                leg_syms.append(lsym)
+                # Same 1.15x manipulated-pool guard per leg!
+                quote_caps.append(max(int(math.ceil(leg_est * 1.15 * 1e18)), 10**15))
+                if asset_addr == WHYPE_ADDRESS.lower():
+                    routes.append([])
+                    hop_descs.append("Direct HYPE → WHYPE wrap")
+                else:
+                    hops = (rec.get("route") or {}).get("hops") or []
+                    if not hops:
+                        raise ValueError(f"No live PoolKey route available for {lsym}.")
+                    routes.append([
+                        {
+                            "currency0": h["currency0"],
+                            "currency1": h["currency1"],
+                            "fee": int(h["fee"]),
+                            "tickSpacing": int(h["tickSpacing"]),
+                            "hooks": h["hooks"],
+                        }
+                        for h in hops
+                    ])
+                    hop_descs.append(f"{len(hops)}-hop Uniswap v4 route")
+
+            q_cd = encode_zap_in(norm_comp, shares_wei, routes, quote_caps, SIMULATION_DUMMY_RECIPIENT, deadline)
+            return {
+                "composite": checksum_address(norm_comp),
+                "normComp": norm_comp,
+                "symbol": detail.get("symbol") or norm_comp[:8],
+                "hypeAmount": amt,
+                "hypeUsd": hype_usd_local,
+                "sharesWei": shares_wei,
+                "onchainAssets": onchain_assets,
+                "routes": routes,
+                "navEst": nav_est,
+                "weightsPct": weights_pct,
+                "hopDescs": hop_descs,
+                "legSymbols": leg_syms,
+                "quoteCaps": quote_caps,
+                "quoteCalldata": q_cd,
+                "quoteValueWei": sum(quote_caps),
+            }
+
+        with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+            prepped = list(pool.map(_prep_basket, items))
+
+        hype_usd = next((b["hypeUsd"] for b in prepped if b["hypeUsd"] > 0), 0.0)
+        total_est_hype = sum(b["hypeAmount"] for b in prepped)
+
+        # 2. Pass 1: Sequential atomic quote INSIDE Multicall3.aggregate3Value so cross-basket shared-pool impact is priced accurately!
+        quote_mc_calls = [
+            (zap_addr, False, b["quoteValueWei"], bytes.fromhex(b["quoteCalldata"][2:]))
+            for b in prepped
+        ]
+        quote_mc_cd = encode_aggregate3_value(quote_mc_calls)
+        quote_total_val = sum(b["quoteValueWei"] for b in prepped)
+
+        quoted_per_basket: list[list[int]] | None = None
+        quote_fail_err: dict[str, Any] | None = None
+        try:
+            q_res_hex = self.rpc.call(
+                "eth_call",
+                [{"to": MULTICALL3_ADDRESS, "data": quote_mc_cd, "value": hex(quote_total_val)}, "latest"],
+            )
+            mc_decoded = decode_aggregate3_result(q_res_hex)
+            if len(mc_decoded) == len(prepped) and all(ok for ok, _ in mc_decoded):
+                parsed_all: list[list[int]] = []
+                for b, (_, ret_b) in zip(prepped, mc_decoded):
+                    sp = decode_uint256_array(ret_b)
+                    if len(sp) != len(b["onchainAssets"]) or sum(sp) <= 0:
+                        parsed_all = []
+                        break
+                    parsed_all.append(sp)
+                if len(parsed_all) == len(prepped):
+                    quoted_per_basket = parsed_all
+        except ElysiumRPCError as exc:
+            # Pinpoint which basket reverted by probing with allowFailure=True in one single eth_call!
+            quote_fail_err = decode_revert_error(exc.rpc_error)
+            try:
+                probe_calls = [
+                    (zap_addr, True, b["quoteValueWei"], bytes.fromhex(b["quoteCalldata"][2:]))
+                    for b in prepped
+                ]
+                probe_hex = self.rpc.call(
+                    "eth_call",
+                    [{"to": MULTICALL3_ADDRESS, "data": encode_aggregate3_value(probe_calls), "value": hex(quote_total_val)}, "latest"],
+                )
+                probe_dec = decode_aggregate3_result(probe_hex)
+                for b, (ok_b, ret_b) in zip(prepped, probe_dec):
+                    if not ok_b:
+                        sub_err = decode_revert_error({"message": "execution reverted", "data": "0x" + ret_b.hex()}, leg_symbols=b["legSymbols"])
+                        quote_fail_err = {
+                            **sub_err,
+                            "basketSymbol": b["symbol"],
+                            "message": f"{b['symbol']}: {sub_err['message']}",
+                        }
+                        break
+            except Exception:
+                pass
+
+        # 3. Build final per-basket maxSpend + atomic aggregate3Value calldata (allowFailure = False!)
+        final_mc_calls: list[tuple[str, bool, int, bytes]] = []
+        basket_summaries: list[dict[str, Any]] = []
+        all_legs_flat: list[dict[str, Any]] = []
+        total_value_wei = 0
+
+        for b_idx, b in enumerate(prepped):
+            q_legs = quoted_per_basket[b_idx] if quoted_per_basket is not None else None
+            max_spend: list[int] = []
+            b_legs: list[dict[str, Any]] = []
+            for l_idx in range(len(b["onchainAssets"])):
+                leg_est = b["navEst"][l_idx]
+                if q_legs is not None:
+                    l_max = int(math.ceil(q_legs[l_idx] * slip_mult)) + 10**11
+                else:
+                    l_max = int(math.ceil(leg_est * slip_mult * 1e18)) + 10**11
+                max_spend.append(l_max)
+                leg_row = {
+                    "basket": b["symbol"],
+                    "symbol": b["legSymbols"][l_idx],
+                    "weightPct": b["weightsPct"][l_idx],
+                    "estHype": round(leg_est, 6),
+                    "simulatedHype": round(q_legs[l_idx] / 1e18, 6) if q_legs is not None else None,
+                    "maxHype": round(l_max / 1e18, 6),
+                    "route": b["hopDescs"][l_idx],
+                }
+                b_legs.append(leg_row)
+                all_legs_flat.append(leg_row)
+
+            b_val_wei = sum(max_spend)
+            total_value_wei += b_val_wei
+            final_cd = encode_zap_in(b["normComp"], b["sharesWei"], b["routes"], max_spend, norm_to, deadline)
+            final_mc_calls.append((zap_addr, False, b_val_wei, bytes.fromhex(final_cd[2:])))
+            b_sim_hype = round(sum(q_legs) / 1e18, 6) if q_legs is not None else round(b["hypeAmount"], 6)
+            basket_summaries.append({
+                "symbol": b["symbol"],
+                "composite": b["composite"],
+                "shares": round(b["sharesWei"] / 1e18, 6),
+                "sharesWei": str(b["sharesWei"]),
+                "estCostHype": round(b["hypeAmount"], 6),
+                "simulatedCostHype": b_sim_hype,
+                "valueHype": round(b_val_wei / 1e18, 6),
+                "legs": b_legs,
+            })
+
+        batch_calldata = encode_aggregate3_value(final_mc_calls)
+        gas_price_wei = registry.get("gasPriceWei")
+
+        # 4. Pass 2: Final live eth_call + eth_estimateGas (+ sender HYPE balance check) on Multicall3.aggregate3Value!
+        if quote_fail_err is not None and quoted_per_basket is None:
+            sim: dict[str, Any] = {
+                "ok": False,
+                "routeOk": False,
+                "senderOk": False,
+                "senderChecked": bool(norm_sender),
+                "insufficientFunds": bool(quote_fail_err.get("insufficientFunds")),
+                "estimatedGas": None,
+                "gasLimit": None,
+                "gasLimitDec": None,
+                "gasPriceWei": gas_price_wei,
+                "gasPriceGwei": registry.get("gasPriceGwei"),
+                "estGasCostHype": None,
+                "spentPerLegWei": None,
+                "spentTotalHype": None,
+                "decodedError": quote_fail_err,
+                "message": quote_fail_err.get("message") or "Atomic batch simulation reverted on Elysium.",
+            }
+        else:
+            sim = self.rpc.simulate_tx(
+                to=MULTICALL3_ADDRESS,
+                data=batch_calldata,
+                value_wei=total_value_wei,
+                sender=norm_sender,
+                decode_zap_spend=False,
+                require_sender_for_route=False,
+                gas_price_wei=gas_price_wei,
+            )
+
+        quoted_total_wei = sum(sum(q) for q in quoted_per_basket) if quoted_per_basket is not None else None
+        simulated_cost_hype = round(quoted_total_wei / 1e18, 6) if (sim["routeOk"] and quoted_total_wei) else None
+        display_cost_hype = simulated_cost_hype if simulated_cost_hype is not None else round(total_est_hype, 6)
+        ref_base_wei = quoted_total_wei if (quoted_total_wei and quoted_total_wei > 0) else int(total_est_hype * 1e18)
+        effective_cap_pct = round(((total_value_wei / ref_base_wei) - 1.0) * 100.0, 2) if ref_base_wei > 0 else round(slippage_bps / 100.0, 2)
+        cost_delta_pct = round(((display_cost_hype - total_est_hype) / total_est_hype) * 100.0, 2) if total_est_hype > 0 else 0.0
+
+        est_gas_hype = sim.get("estGasCostHype")
+        est_gas_usd = round(est_gas_hype * hype_usd, 4) if (est_gas_hype is not None and hype_usd > 0) else None
+        gas_to_value_pct = (
+            round((est_gas_hype / display_cost_hype) * 100.0, 1)
+            if (est_gas_hype is not None and display_cost_hype > 0)
+            else None
+        )
+
+        market_hours = get_us_market_status()
+        has_eq = any(is_equity_symbol(r["symbol"]) for r in all_legs_flat)
+        sym_list_str = " + ".join(b["symbol"] for b in basket_summaries)
+
+        warnings: list[str] = []
+        if not is_preview:
+            warnings.append(
+                f"Atomic 1-tx execution via Multicall3: all {len(basket_summaries)} baskets mint or revert together; 0 wei retained in Multicall3 and all unspent HYPE auto-refunds directly to {checksum_address(norm_to)[:10]}…."
+            )
+        if simulated_cost_hype is not None and cost_delta_pct >= 3.0:
+            warnings.append(
+                f"Pool price above NAV: combined live Uniswap v4 execution ({display_cost_hype:.4f} HYPE) is +{cost_delta_pct:.2f}% above basket NAV "
+                f"({total_est_hype:.4f} HYPE). Consider a smaller split or waiting for tighter pools."
+            )
+        if est_gas_hype is not None and display_cost_hype > 0:
+            gas_usd_str = f" (≈ ${est_gas_usd:.3f})" if est_gas_usd is not None else ""
+            if est_gas_hype >= display_cost_hype:
+                warnings.append(
+                    f"Gas exceeds zap value: estimated network gas (~{est_gas_hype:.5f} HYPE{gas_usd_str}) is larger than this {display_cost_hype:.4f} HYPE split."
+                )
+            elif gas_to_value_pct is not None and gas_to_value_pct >= 15.0:
+                warnings.append(
+                    f"High gas overhead: estimated network gas (~{est_gas_hype:.5f} HYPE{gas_usd_str}) is ~{gas_to_value_pct:.0f}% of this split."
+                )
+        if has_eq and not market_hours["isRegularOpen"]:
+            warnings.append(f"{market_hours['label']}: consider using >= 2.5% slippage buffer or waiting for regular US market hours.")
+
+        return {
+            "action": "zapBatch",
+            "atomic": True,
+            "basketCount": len(basket_summaries),
+            "previewOnly": is_preview,
+            "signable": bool((not is_preview) and sim["ok"]),
+            "builtAt": now_ts,
+            "chainId": registry["chainId"],
+            "to": MULTICALL3_ADDRESS,
+            "compositeZap": zap_addr,
+            "recipient": None if is_preview else checksum_address(norm_to),
+            "sender": None if is_preview else checksum_address(norm_sender),
+            "value": hex(total_value_wei),
+            "valueHype": round(total_value_wei / 1e18, 6),
+            "estCostHype": round(total_est_hype, 6),
+            "simulatedCostHype": display_cost_hype,
+            "costDeltaPct": cost_delta_pct,
+            # NEVER return signable calldata in preview mode!
+            "data": None if is_preview else batch_calldata,
+            "calldataBytes": (len(batch_calldata) - 2) // 2,
+            "estimatedGas": sim["estimatedGas"],
+            "gasLimit": sim["gasLimit"],
+            "gasLimitDec": sim["gasLimitDec"],
+            "gasPriceGwei": sim.get("gasPriceGwei") or registry.get("gasPriceGwei"),
+            "estGasCostHype": est_gas_hype,
+            "estGasCostUsd": est_gas_usd,
+            "gasToValuePct": gas_to_value_pct,
+            "simulation": sim,
+            "verifiedContract": True,
+            "contractLabel": f"Official Multicall3 → CompositeZapV3 ({len(basket_summaries)} baskets, 1 tx)",
+            "registryProof": registry["registry"],
+            "symbol": sym_list_str,
+            "slippageBps": slippage_bps,
+            "effectiveCapPct": effective_cap_pct,
+            "quotedFromPool": quoted_per_basket is not None,
+            "deadline": deadline,
+            "baskets": basket_summaries,
+            "legs": all_legs_flat,
+            "summary": f"Atomically mint {sym_list_str} in 1 transaction via Multicall3 → CompositeZapV3 (sim. {display_cost_hype:.4f} HYPE, max cap {total_value_wei / 1e18:.4f} HYPE).",
             "warnings": warnings,
         }
 
