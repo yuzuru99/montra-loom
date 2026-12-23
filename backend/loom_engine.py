@@ -1329,8 +1329,8 @@ class LoomEngine:
             leg_weights_pct.append(round(w_frac * 100.0, 2))
             leg_sym = rec.get("symbol") or asset_addr[:8]
             leg_symbols.append(leg_sym)
-            # Generous quote-only cap (2x NAV leg estimate, min 0.001 HYPE) to read actual live pool cost per leg
-            quote_max_spend.append(max(int(math.ceil(leg_est * 2.0 * 1e18)), 10**15))
+            # Guarded quote-only cap (+15% max leg deviation above NAV, min 0.001 HYPE) to read live pool cost while blocking manipulated pools
+            quote_max_spend.append(max(int(math.ceil(leg_est * 1.15 * 1e18)), 10**15))
 
             if asset_addr == WHYPE_ADDRESS.lower():
                 routes.append([])

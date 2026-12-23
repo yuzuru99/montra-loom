@@ -154,20 +154,26 @@ def run_all() -> None:
     sim_slipped = eng.rpc.simulate_tx(reg["compositeZap"], tight_cd, value_wei=int(2e18), leg_symbols=b_syms)
     assert sim_slipped["routeOk"] is False and (sim_slipped.get("decodedError") or {}).get("code") == "Slipped", f"Expected deterministic Slipped, got {sim_slipped}"
 
-    # Verify >= 3% pool-above-NAV warning fires when live pool execution exceeds NAV by >= 3%
+    # Verify >= 3% pool-above-NAV warning fires (+6.4%) AND extreme +25% manipulated-pool deviation is hard-blocked by 1.15x cap
     orig_get_comp = eng.client.get_composite
     try:
-        def _inflated_nav_comp(addr, bypass_cache=False):
-            d = orig_get_comp(addr, bypass_cache=bypass_cache)
-            if addr.lower() == BEDROCK.lower():
-                d = dict(d)
-                d["value"] = {**(d.get("value") or {}), "hype": float((d.get("value") or {})["hype"]) * 0.94}
-            return d
-        eng.client.get_composite = _inflated_nav_comp
+        def _nav_factor(mult):
+            def _wrapped(addr, bypass_cache=False):
+                d = orig_get_comp(addr, bypass_cache=bypass_cache)
+                if addr.lower() == BEDROCK.lower():
+                    d = dict(d)
+                    d["value"] = {**(d.get("value") or {}), "hype": float((d.get("value") or {})["hype"]) * mult}
+                return d
+            return _wrapped
+        eng.client.get_composite = _nav_factor(0.94)
         tx_nav_warn = eng.build_zap_in_tx(BEDROCK, None, hype_amount=1.0, slippage_bps=150)
         assert tx_nav_warn["simulation"]["routeOk"] is True
         assert tx_nav_warn["costDeltaPct"] >= 3.0, f"Expected >=3% delta, got {tx_nav_warn['costDeltaPct']}"
         assert any("above NAV" in w_msg for w_msg in tx_nav_warn["warnings"]), f"Missing >=3% NAV warning: {tx_nav_warn['warnings']}"
+
+        eng.client.get_composite = _nav_factor(0.80)  # Simulates pool +25% above NAV -> MUST block!
+        tx_nav_block = eng.build_zap_in_tx(BEDROCK, None, hype_amount=1.0, slippage_bps=150)
+        assert tx_nav_block["simulation"]["routeOk"] is False and tx_nav_block["signable"] is False, f"+25% above NAV MUST be blocked: {tx_nav_block['simulation']}"
     finally:
         eng.client.get_composite = orig_get_comp
 
